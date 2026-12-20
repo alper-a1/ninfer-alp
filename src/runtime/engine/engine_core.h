@@ -2268,6 +2268,7 @@ private:
             auto committed = instance_.program->commit(
                 std::move(pending), std::span<const CommitDecision>(decisions.data(), row_count),
                 CommitObservation::ReleasedRowsOnly, &program_call.failed_timing());
+            NINFER_CUDA_STAGE("commit");
             program_call.finish(committed.timing);
             // The commit samples and settles the unit's output, so its time belongs to the unit:
             // a decode round, or the prefill unit that emitted the first token.
@@ -2737,6 +2738,7 @@ private:
         ProgramCallScope program_call(*this);
         auto progress = instance_.program->advance_prefill(
             *request->sequence, &program_call.failed_timing(), step_cap, proceed);
+        NINFER_CUDA_STAGE("prefill");
         program_call.finish(progress.timing);
         // Each chunk counts as a unit that ran ahead of the other lanes' prompts.
         for (std::uint32_t chunk = 0; chunk < std::max(progress.chunks, 1U); ++chunk) {
@@ -2785,6 +2787,7 @@ private:
             const runtime::ExecutionTiming timing = instance_.program->prefill_batch(
                 std::span<const SequenceHandle>(sequences.data(), lanes.size()),
                 &program_call.failed_timing());
+            NINFER_CUDA_STAGE("prefill.batch");
             program_call.finish(timing);
             cumulative_stats_.prefill_seconds_total +=
                 static_cast<double>(timing.elapsed_ns()) * 1e-9;
@@ -2800,6 +2803,7 @@ private:
             ProgramCallScope program_call(*this);
             auto progress =
                 instance_.program->advance_prefill(*request->sequence, &program_call.failed_timing());
+            NINFER_CUDA_STAGE("prefill");
             program_call.finish(progress.timing);
             resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
         }
@@ -3356,6 +3360,7 @@ private:
         ProgramCallScope program_call(*this);
         auto pending = instance_.program->decode(
             membership.sequence_span(), membership.budget_span(), &program_call.failed_timing());
+        NINFER_CUDA_STAGE("decode");
         program_call.finish(pending.execution_timing());
         cumulative_stats_.decode_seconds_total +=
             static_cast<double>(pending.execution_timing().elapsed_ns()) * 1e-9;
