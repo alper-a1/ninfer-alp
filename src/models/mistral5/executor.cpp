@@ -2274,7 +2274,7 @@ struct Core {
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n,
-                      unsigned* sym_call = nullptr) {
+                      unsigned* sym_call = nullptr, const B* extra_r0 = nullptr) {
         const int dim = l.kind == '-' ? G::mlp : width;
         if (!dense_p2p && !dense_exchange) {
             linear(l.up, x, tmp, dim, hidden, n);
@@ -2340,7 +2340,8 @@ struct Core {
                     kernels::p2p_ring2_allreduce_fp32_to_bf16(
                         static_cast<std::uint64_t*>(r0_ring_in.p),
                         static_cast<std::uint64_t*>(peers[1].ring_in.p), y0, y, n * hidden,
-                        static_cast<const unsigned*>(r0_ring_tag.p), (*sym_call)++, stream);
+                        static_cast<const unsigned*>(r0_ring_tag.p), (*sym_call)++, stream,
+                        extra_r0);
                 } else if (eager_dma) {
                     p2p_wait_up(true);
                     kernels::add_fp32_to_bf16(y, y0, static_cast<const float*>(p2p_r0_recv.p),
@@ -2521,6 +2522,68 @@ struct Core {
         kernels::combine_add_norm<G>(l, products0, share, static_cast<const int*>(local.p), z1,
                                      use_fp32, x, n, routes, stream);
         linear(l.expand, x, routed, hidden, latent, n);
+    }
+
+    // Local-combine P2P routed experts for decode (10x smaller return, zero pack D2D, zero gather_rows).
+    void routed_experts_sym_p2p(const Layer& l, const B* down, B* routed, B* tmp, int n) {
+        const auto* share       = static_cast<const float*>(weights.p);
+        const auto* ids         = static_cast<const int*>(indices.p);
+        const std::size_t pairs = std::size_t(n) * routes;
+        const std::size_t down_b = std::size_t(n) * latent * sizeof(B);
+        const std::size_t ids_b  = (pairs * sizeof(int) + 15) / 16 * 16;
+        const std::size_t wt_b   = (pairs * sizeof(float) + 15) / 16 * 16;
+        const std::size_t z_b    = std::size_t(n) * latent * sizeof(float);
+        Peer& peer0              = peers[1];
+        kernels::p2p_push_fused_down(peer0.p2p_in.p, nullptr, 0, down, down_b, ids, ids_b, share,
+                                     wt_b, static_cast<unsigned*>(p2p_r0_done.p),
+                                     static_cast<unsigned*>(peer0.p2p_flag.p), stream);
+        {
+            RankBinding bind(device, 1);
+            Peer& peer = peers[1];
+            p2p_wait_down(peer, false);
+            auto* pin        = static_cast<std::byte*>(peer.p2p_in.p);
+            const B* pd      = reinterpret_cast<const B*>(pin);
+            const int* pids  = reinterpret_cast<const int*>(pin + down_b);
+            const float* pwt = reinterpret_cast<const float*>(pin + down_b + ids_b);
+            auto* mine       = static_cast<int*>(peer.local.p);
+            const auto [first, last] = ranges[1];
+            ops::gguf::moe_local_experts(pids, int(pairs), int(first), int(last), mine, peer.stream);
+            auto* raw_prod = static_cast<B*>(peer.moe_products.p);
+            if (!peer.delivery) {
+                Layer piece = l;
+                piece.w1    = model.pieces[1][std::size_t(l.bank)].w1;
+                piece.w2    = model.pieces[1][std::size_t(l.bank)].w2;
+                kernels::expert_products<G>(piece, nullptr, int(last - first), mine, pd,
+                                            static_cast<B*>(peer.intermediate.p), raw_prod,
+                                            peer.workspace.p, n, routes, peer.stream, fast_experts);
+            } else {
+                const ExpertDelivery::Call pc =
+                    peer.delivery->fully_resident()
+                        ? ExpertDelivery::Call{}
+                        : peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
+                held_products(l, *peer.delivery, pc, int(last - first), mine, pd,
+                              static_cast<B*>(peer.intermediate.p), raw_prod, peer.workspace.p, n,
+                              peer.stream);
+            }
+            kernels::combine_local<G>(raw_prod, pwt, mine, peer.p2p_out.p, true, n, routes,
+                                      peer.stream);
+            p2p_send_up(peer, z_b, false);
+        }
+        B* products0 = tmp + n * routes * width;
+        if (!delivery) {
+            kernels::expert_products<G>(l, nullptr, int(ranges[0].second),
+                                        static_cast<const int*>(local.p), down, tmp, products0,
+                                        routing.p, n, routes, stream, fast_experts);
+        } else {
+            held_products(l, *delivery, call, int(ranges[0].second),
+                          static_cast<const int*>(local.p), down, tmp, products0, routing.p, n,
+                          stream);
+        }
+        p2p_wait_up(false);
+        // Safe to write normalized latent sum into tmp (disjoint from products0) so x stays intact
+        kernels::combine_add_norm<G>(l, products0, share, static_cast<const int*>(local.p),
+                                     p2p_r0_recv.p, true, tmp, n, routes, stream);
+        linear(l.expand, tmp, routed, hidden, latent, n);
     }
 
     // The routed experts after route(): `sum` takes their latent sum.
@@ -3010,8 +3073,13 @@ struct Core {
                     }
                 }
                 if (l.kind == '-' || l.bank >= 0) {
-                    feed_forward(l, x, y, tmp, n, &sym_call);
-                    if (l.bank >= 0) {
+                    const B* extra_r0 = nullptr;
+                    if (l.bank >= 0 && !forked && !ranges.empty() && !call.cpu) {
+                        routed_experts_sym_p2p(l, down, routed, tmp, n);
+                        extra_r0 = routed;
+                    }
+                    feed_forward(l, x, y, tmp, n, &sym_call, extra_r0);
+                    if (l.bank >= 0 && !extra_r0) {
                         if (forked) {
                             join_experts();
                         } else {
@@ -3028,9 +3096,12 @@ struct Core {
                                 static_cast<const unsigned*>(peer.ring_tag.p), cid,
                                 peer.dense_stream);
                         }
+                        pending      = {&l.ffn, y, routed};
+                        peer_pending = {&pc.second, py, pr};
+                    } else {
+                        pending      = {&l.ffn, y, nullptr};
+                        peer_pending = {&pc.second, py, nullptr};
                     }
-                    pending      = {&l.ffn, y, l.bank >= 0 ? routed : nullptr};
-                    peer_pending = {&pc.second, py, l.bank >= 0 ? pr : nullptr};
                 }
                 return;
             }

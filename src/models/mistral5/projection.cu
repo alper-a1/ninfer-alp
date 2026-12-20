@@ -796,6 +796,7 @@ __global__ void __launch_bounds__(256)
     p2p_ring2_allreduce_fp32_to_bf16_kernel(std::uint64_t* __restrict__ my_in,
                                             std::uint64_t* __restrict__ peer_in,
                                             const float* __restrict__ local_in,
+                                            const B* __restrict__ extra_bf16,
                                             B* __restrict__ local_dst, int count,
                                             const unsigned* __restrict__ tag_ptr,
                                             unsigned call_id) {
@@ -807,9 +808,12 @@ __global__ void __launch_bounds__(256)
     const int stride        = gridDim.x * blockDim.x;
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < triples; e += stride) {
         const int j = e * 3;
-        const unsigned short b0 = j < count ? bf16_bits(local_in[j]) : 0;
-        const unsigned short b1 = j + 1 < count ? bf16_bits(local_in[j + 1]) : 0;
-        const unsigned short b2 = j + 2 < count ? bf16_bits(local_in[j + 2]) : 0;
+        const float l0 = j < count ? (local_in[j] + (extra_bf16 ? __bfloat162float(extra_bf16[j]) : 0.f)) : 0.f;
+        const float l1 = j + 1 < count ? (local_in[j + 1] + (extra_bf16 ? __bfloat162float(extra_bf16[j + 1]) : 0.f)) : 0.f;
+        const float l2 = j + 2 < count ? (local_in[j + 2] + (extra_bf16 ? __bfloat162float(extra_bf16[j + 2]) : 0.f)) : 0.f;
+        const unsigned short b0 = j < count ? bf16_bits(l0) : 0;
+        const unsigned short b1 = j + 1 < count ? bf16_bits(l1) : 0;
+        const unsigned short b2 = j + 2 < count ? bf16_bits(l2) : 0;
         const std::uint64_t w = std::uint64_t(b0) | (std::uint64_t(b1) << 16) |
                                 (std::uint64_t(b2) << 32) | (std::uint64_t(tag15) << 48);
         *reinterpret_cast<volatile std::uint64_t*>(peer_buf + e) = w;
@@ -881,12 +885,12 @@ void p2p_ring_next_tag(unsigned* tag, cudaStream_t stream) {
 void p2p_ring2_allreduce_fp32_to_bf16(std::uint64_t* my_in, std::uint64_t* peer_in,
                                       const float* local_in, B* local_dst, int count,
                                       const unsigned* tag_ptr, unsigned call_id,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream, const B* extra_bf16) {
     if (count <= 0) { return; }
     const int triples = (count + 2) / 3;
     const unsigned blocks = unsigned(std::min((triples + 255) / 256, 16));
     p2p_ring2_allreduce_fp32_to_bf16_kernel<<<blocks, 256, 0, stream>>>(
-        my_in, peer_in, local_in, local_dst, count, tag_ptr, call_id);
+        my_in, peer_in, local_in, extra_bf16, local_dst, count, tag_ptr, call_id);
     CUDA_CHECK(cudaGetLastError());
 }
 

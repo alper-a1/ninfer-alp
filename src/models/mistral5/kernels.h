@@ -299,7 +299,7 @@ void p2p_ring_next_tag(unsigned* tag, cudaStream_t stream);
 void p2p_ring2_allreduce_fp32_to_bf16(std::uint64_t* my_in, std::uint64_t* peer_in,
                                       const float* local_in, B* local_dst, int count,
                                       const unsigned* tag_ptr, unsigned call_id,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream, const B* extra_bf16 = nullptr);
 void p2p_ring2_bcast_send_bf16(std::uint64_t* peer_in, const B* local_src, int count,
                                const unsigned* tag_ptr, unsigned call_id, cudaStream_t stream);
 void p2p_ring2_bcast_recv_bf16(std::uint64_t* my_in, B* local_dst, int count,
