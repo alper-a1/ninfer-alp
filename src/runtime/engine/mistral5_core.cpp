@@ -244,22 +244,24 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     // (--kv-page-budget) takes the place of the growing caches, and its budget is the room.
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    const bool can_share = !chosen_drafts && run.sequences >= 2 && !model->banks.empty() &&
+                           !options.expert_cache_bytes && !options.kv_page_budget_mib;
     std::string unshared;
-    for (run.share_context = false;; run.share_context = true) {
-        for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
-            run.prefill_chunk = chunk;
+    for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
+        run.prefill_chunk = chunk;
+        for (bool share : {false, true}) {
+            if (share && !can_share) { continue; }
+            run.share_context = share;
             try {
                 instance->executor = std::make_unique<Executor>(*model, device, run);
                 break;
             } catch (const DeviceMemoryExhausted& error) {
-                if (chunk > 256) { continue; }
-                if (run.share_context || chosen_drafts || run.sequences < 2 ||
-                    model->banks.empty() || options.expert_cache_bytes ||
-                    options.kv_page_budget_mib) {
-                    throw;
+                if (!share && can_share) {
+                    unshared = error.what();
+                    continue;
                 }
-                unshared = error.what();
-                break;
+                if (chunk > 256) { break; }
+                throw;
             }
         }
         if (instance->executor) { break; }

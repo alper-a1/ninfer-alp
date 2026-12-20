@@ -324,6 +324,9 @@ struct SequenceCore<Instance>::Impl {
     static constexpr double kPrefillSecondsPerToken  = 2e-4;
     // The fewest tokens of a prompt step cut to the room a shared prompt pass has left.
     static constexpr std::uint32_t kMinSharedPiece = 64;
+    static constexpr std::size_t kFastLaneMaxPromptTokens = 2048;
+    static constexpr std::uint32_t kMaxFastLaneSkips      = 2;
+    std::uint32_t fast_lane_skips           = 0;
     std::uint32_t decode_run                = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
 
@@ -1127,6 +1130,44 @@ struct SequenceCore<Instance>::Impl {
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
 
+    // Cost of evicting an idle slot with no prefix reuse: keep large warm sessions resident on
+    // device instead of dumping them to host RAM for a tiny auxiliary request.
+    [[nodiscard]] static std::size_t eviction_cost(const Slot& slot) noexcept {
+        if (slot.fed.empty() && slot.anchor.empty()) { return 0; }
+        if (slot.disposable) { return 1; }
+        return std::max(slot.fed.size(), slot.anchor.size());
+    }
+
+    // Best idle sequence for prompt: highest prefix reuse first, then lowest eviction cost
+    // (preserving large warm sessions over tiny/empty slots), with LRU tie-breaking.
+    [[nodiscard]] std::optional<std::uint32_t> best_idle_slot(const Request& prompt) const {
+        std::optional<std::uint32_t> best;
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            if (slots[s].request) { continue; }
+            if (!best) {
+                best = s;
+                continue;
+            }
+            const auto candidate = reuse(slots[s], prompt);
+            const auto current   = reuse(slots[*best], prompt);
+            if (candidate != current) {
+                if (candidate > current) { best = s; }
+                continue;
+            }
+            const auto cand_cost = eviction_cost(slots[s]);
+            const auto curr_cost = eviction_cost(slots[*best]);
+            // Group small slots (<=4K) together so normal LRU rotation still applies among them,
+            // while strictly protecting large sessions from eviction by cold/aux requests.
+            const auto cand_tier = cand_cost <= 1 ? cand_cost : (cand_cost <= 4096 ? 2 : cand_cost);
+            const auto curr_tier = curr_cost <= 1 ? curr_cost : (curr_cost <= 4096 ? 2 : curr_cost);
+            if (cand_tier < curr_tier ||
+                (cand_tier == curr_tier && slots[s].last_used < slots[*best].last_used)) {
+                best = s;
+            }
+        }
+        return best;
+    }
+
     // Moves queued requests into free sequences; returns whether a request left the queue.
     bool admit() {
         bool moved = false;
@@ -1136,29 +1177,42 @@ struct SequenceCore<Instance>::Impl {
             {
                 std::lock_guard lock(queue_mutex);
                 if (pending.empty()) { return moved; }
-                for (std::uint32_t s = 0; s < slots.size(); ++s) {
-                    if (slots[s].request) { continue; }
-                    if (!best) {
-                        best = s;
-                        continue;
-                    }
-                    const Request& prompt = *pending.front();
-                    const auto candidate  = reuse(slots[s], prompt);
-                    const auto current   = reuse(slots[*best], prompt);
-                    if (candidate > current ||
-                        (candidate == current && slots[s].last_used < slots[*best].last_used)) {
-                        best = s;
+                const auto now        = Clock::now();
+                std::size_t chosen    = 0;
+                const Request& head   = *pending.front();
+                auto head_slot        = best_idle_slot(head);
+                if (!head_slot) { return moved; }
+                const bool head_expired = now > head.deadline;
+                const bool head_fits    = head_expired || context_fits(head, *head_slot);
+                bool took_fast_lane     = false;
+
+                // Fast-lane admission & backfill for short aux requests (<= 2K prompt tokens):
+                // jump ahead of a larger queued request (bounded to prevent starvation), or
+                // backfill past a head blocked on shared KV room.
+                if (!head_expired && pending.size() > 1 &&
+                    (!head_fits || (head.prompt_tokens.size() > kFastLaneMaxPromptTokens &&
+                                    fast_lane_skips < kMaxFastLaneSkips))) {
+                    for (std::size_t idx = 1; idx < pending.size(); ++idx) {
+                        const Request& cand = *pending[idx];
+                        if (cand.prompt_tokens.size() > kFastLaneMaxPromptTokens) { continue; }
+                        auto slot = best_idle_slot(cand);
+                        if (slot && context_fits(cand, *slot)) {
+                            chosen         = idx;
+                            best           = slot;
+                            took_fast_lane = true;
+                            break;
+                        }
                     }
                 }
-                if (!best) { return moved; }
-                // Where the sequences share their caches' room, the oldest request waits for its
-                // rows, which the running requests give back as they finish, until its deadline.
-                if (!context_fits(*pending.front(), *best) &&
-                    Clock::now() <= pending.front()->deadline) {
-                    return moved;
+                if (!took_fast_lane) {
+                    if (!head_fits) { return moved; }
+                    best            = head_slot;
+                    fast_lane_skips = 0;
+                } else if (head_fits) {
+                    ++fast_lane_skips;
                 }
-                request = std::move(pending.front());
-                pending.pop_front();
+                request = std::move(pending[chosen]);
+                pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(chosen));
                 moved = true;
             }
             if (Clock::now() > request->deadline) {
