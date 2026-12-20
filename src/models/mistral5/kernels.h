@@ -243,7 +243,7 @@ struct Projection {
     bool fp32 = false;
 };
 
-inline constexpr int projection_parts = 6, projection_tokens = 8;
+inline constexpr int projection_parts = 6, projection_tokens = 16;
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
 // The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows

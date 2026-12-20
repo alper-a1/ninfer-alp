@@ -64,6 +64,7 @@ struct Model {
         // The artifact's draft head (proposal/head, every vocabulary row); without it the drafts
         // take the target's head.
         std::optional<ninfer::Weight> head;
+        std::optional<ninfer::Weight> head_peer;
     };
 
     std::optional<Drafter> mtp;

@@ -202,6 +202,7 @@ struct Core {
         DeviceBuffer p2p_in, p2p_out, p2p_flag, p2p_done;
         std::vector<PeerSeq> seqs;
         std::unique_ptr<Blas> dense_blas;
+        std::unique_ptr<WorkspaceArena> head_space;
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::vector<Peer> peers; // by rank; rank 0's is unused
@@ -557,7 +558,10 @@ struct Core {
         }
         reserve(branch, rank0_recurrent_bytes());
         reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
-        reserve(position, kSpanChunks * sizeof(int));
+        const std::size_t pos_slots = std::max(
+            {std::size_t(kSpanChunks), std::size_t(kernels::projection_tokens),
+             std::size_t(std::max(1U, options.mtp_tokens)) * kernels::projection_tokens});
+        reserve(position, pos_slots * sizeof(int));
         reserve(router, n * experts * sizeof(float));
         reserve(indices, n * routes * sizeof(int));
         reserve(weights, n * routes * sizeof(float));
@@ -611,17 +615,21 @@ struct Core {
             }
         }
         if (m.mtp) {
-            draft_ids   = DeviceBuffer((1 + options.mtp_tokens) * sizeof(int));
-            draft_probs = DeviceBuffer(options.mtp_tokens * sizeof(float));
-            draft_state = DeviceBuffer(hidden * sizeof(B));
-            auto bytes  = ops::argmax_logprobs_workspace_bytes(vocab, 1);
+            constexpr std::size_t kMaxDraftB = kernels::projection_tokens;
+            draft_ids   = DeviceBuffer((1 + options.mtp_tokens) * kMaxDraftB * sizeof(int));
+            draft_probs = DeviceBuffer(options.mtp_tokens * kMaxDraftB * sizeof(float));
+            draft_state = DeviceBuffer(kMaxDraftB * hidden * sizeof(B));
+            auto bytes  = ops::argmax_logprobs_workspace_bytes(vocab, int(kMaxDraftB));
             if (const auto& head = m.mtp->head) {
+                const int head_rows = m.mtp->head_peer ? vocab / 2 : vocab;
                 bytes = std::max(
-                    bytes, ops::linear_workspace_capacity_bytes(head->qtype, vocab, hidden,
-                                                                ops::LinearPolicy::AllowA8, 1, 1));
+                    bytes, ops::linear_workspace_capacity_bytes(head->qtype, head_rows, hidden,
+                                                                ops::LinearPolicy::AllowA8,
+                                                                1, int(kMaxDraftB)));
             }
             head_space = std::make_unique<WorkspaceArena>(bytes);
-            drafted    = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
+            drafted    = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * kMaxDraftB * 2 *
+                                                            sizeof(float));
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
@@ -649,11 +657,11 @@ struct Core {
             if (m.dense_tp && peers.size() == 2) {
                 dense_in_sz =
                     std::max({std::size_t(n) * hidden * sizeof(B),
-                              std::size_t(8) * hidden * sizeof(B),
+                              std::size_t(kernels::projection_tokens) * hidden * sizeof(B),
                               (input_bytes(int(n)) + 15) / 16 * 16});
                 dense_part_sz =
                     std::max({std::size_t(n) * hidden * sizeof(float),
-                              std::size_t(8) * (vocab / 2) * sizeof(B),
+                              std::size_t(kernels::projection_tokens) * (vocab / 2) * sizeof(B),
                               std::size_t(n) * routes * latent * sizeof(B)});
                 int can01 = 0, can10 = 0;
                 const int d0 = device.rank(0).device, d1 = device.rank(1).device;
@@ -673,7 +681,7 @@ struct Core {
                     dense_exchange =
                         std::make_unique<ExpertParallelExchange>(device, dense_in_sz, dense_part_sz);
                 }
-                reserve(head_left, std::size_t(8) * (vocab / 2) * sizeof(B));
+                reserve(head_left, std::size_t(kernels::projection_tokens) * (vocab / 2) * sizeof(B));
                 reserve(dense_partial_f32, std::size_t(n) * hidden * sizeof(float));
                 if (dense_p2p || m.delta_tp) {
                     CUDA_CHECK(cudaEventCreateWithFlags(&rank0_sync_ev, cudaEventDisableTiming));
@@ -727,6 +735,12 @@ struct Core {
                     if (dense_p2p || m.delta_tp) {
                         CUDA_CHECK(cudaEventCreateWithFlags(&peer.dense_sync_ev,
                                                             cudaEventDisableTiming));
+                    }
+                    if (m.mtp && m.mtp->head_peer) {
+                        const auto pbytes = ops::linear_workspace_capacity_bytes(
+                            m.mtp->head_peer->qtype, vocab / 2, hidden, ops::LinearPolicy::AllowA8,
+                            1, kernels::projection_tokens);
+                        peer.head_space = std::make_unique<WorkspaceArena>(pbytes);
                     }
                     if (m.delta_tp) {
                         const std::size_t prb = peer_recurrent_bytes();
@@ -2312,19 +2326,157 @@ struct Core {
             routed_experts(l, down, x, routed, tmp, 1);
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, 1, stream);
+        draft_head_linear(state, static_cast<B*>(logits.p), 1);
         Tensor head(logits.p, DType::BF16, {vocab, 1});
-        if (d.head) {
-            auto scope = head_space->scope();
-            ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *d.head, head,
-                        ops::LinearPolicy::AllowA8, *head_space, stream);
-        } else {
-            head_linear(state, static_cast<B*>(logits.p), 1);
-        }
         Tensor token(ids + j + 1, DType::I32, {1}),
             logprob(static_cast<float*>(draft_probs.p) + j, DType::FP32, {1});
         auto scope = head_space->scope();
         ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
         join_dense_p2p();
+    }
+
+    void draft_head_linear(const B* state, B* out, int n) {
+        const auto& d = *model.mtp;
+        if (!d.head) {
+            head_linear(state, out, n);
+            return;
+        }
+        if (!d.head_peer || !dense_p2p) {
+            auto scope = head_space->scope();
+            Tensor dst(out, DType::BF16, {vocab, n});
+            ops::linear(Tensor(const_cast<B*>(state), DType::BF16, {hidden, n}), *d.head, dst,
+                        ops::LinearPolicy::AllowA8, *head_space, stream);
+            return;
+        }
+        constexpr int half_v     = vocab / 2;
+        const std::size_t in_b   = std::size_t(n) * hidden * sizeof(B);
+        const std::size_t part_b = std::size_t(n) * half_v * sizeof(B);
+        B* left                  = n == 1 ? out : static_cast<B*>(head_left.p);
+        Peer& peer               = peers[1];
+        kernels::p2p_push(peer.p2p_in.p, state, in_b, static_cast<unsigned*>(p2p_r0_done.p),
+                          static_cast<unsigned*>(peer.p2p_flag.p), stream);
+        {
+            RankBinding bind(device, 1);
+            kernels::p2p_wait(static_cast<unsigned*>(peer.p2p_flag.p), peer.dense_stream);
+            auto pscope = peer.head_space->scope();
+            Tensor pdst(peer.p2p_out.p, DType::BF16, {half_v, n});
+            ops::linear(Tensor(peer.p2p_in.p, DType::BF16, {hidden, n}), *d.head_peer, pdst,
+                        ops::LinearPolicy::AllowA8, *peer.head_space, peer.dense_stream);
+            kernels::p2p_push(p2p_r0_recv.p, peer.p2p_out.p, part_b,
+                              static_cast<unsigned*>(peer.p2p_done.p),
+                              static_cast<unsigned*>(p2p_r0_flag.p), peer.dense_stream);
+        }
+        {
+            auto scope = head_space->scope();
+            Tensor ldst(left, DType::BF16, {half_v, n});
+            ops::linear(Tensor(const_cast<B*>(state), DType::BF16, {hidden, n}), *d.head, ldst,
+                        ops::LinearPolicy::AllowA8, *head_space, stream);
+        }
+        kernels::p2p_wait(static_cast<unsigned*>(p2p_r0_flag.p), stream);
+        if (n == 1) {
+            CUDA_CHECK(cudaMemcpyAsync(out + half_v, p2p_r0_recv.p, part_b,
+                                       cudaMemcpyDeviceToDevice, stream));
+        } else {
+            kernels::concat_halves(out, left, static_cast<const B*>(p2p_r0_recv.p), half_v, n,
+                                   stream);
+        }
+    }
+
+    // Batched draft step j across `n` concurrent sequences (2 <= n <= projection_tokens).
+    void draft_step_batch(Parts parts, int n, int j, int limit) {
+        const auto& d = *model.mtp;
+        const auto& l = d.layer;
+        B* x          = static_cast<B*>(scratch.p);
+        B* y          = x + n * hidden;
+        B* routed     = y + n * hidden;
+        B* sum        = routed + n * hidden;
+        B* down       = sum + n * hidden;
+        B* tmp        = down + n * latent;
+        const int* at = static_cast<int*>(position.p) + j * n;
+        auto* ids     = static_cast<int*>(draft_ids.p);
+        auto* state   = static_cast<B*>(draft_state.p);
+        fork_dense_p2p();
+        kernels::draft_input<G>(ids + j * n, model.embedding, nullptr, state, d.norm_e, d.norm_h,
+                                tmp, n, stream);
+        linear(d.linear, tmp, sum, hidden, 2 * hidden, n);
+        const bool forked = forks(n);
+        const auto routes = [&] {
+            if (forked) {
+                fork_experts(l, routed, n);
+            } else {
+                route(l, routed, down, n);
+            }
+        };
+        if constexpr (G::mtp_shortcut) {
+            kernels::residual_norm<G>(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, n, stream);
+            routes();
+        }
+        kernels::residual_norm<G>(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, n, stream);
+        mixer(l, parts, x, y, tmp, n, at, limit);
+        kernels::residual_norm<G>(sum, y, nullptr, l.ffn.norm, sum, x, n, stream);
+        if constexpr (!G::mtp_shortcut) {
+            CUDA_CHECK(cudaMemcpyAsync(routed, x, std::size_t(n) * hidden * sizeof(B),
+                                       cudaMemcpyDeviceToDevice, stream));
+            routes();
+        }
+        feed_forward(l, x, y, tmp, n);
+        if (forked) {
+            join_experts();
+        } else {
+            routed_experts(l, down, x, routed, tmp, n);
+        }
+        kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, n, stream);
+        draft_head_linear(state, static_cast<B*>(logits.p), n);
+        Tensor head(logits.p, DType::BF16, {vocab, n});
+        Tensor token(ids + (j + 1) * n, DType::I32, {n}),
+            logprob(static_cast<float*>(draft_probs.p) + j * n, DType::FP32, {n});
+        auto scope = head_space->scope();
+        ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
+        join_dense_p2p();
+    }
+
+    void propose_batch(Indices slots, Tokens anchors, int steps, int* result, float* confidence) {
+        const int b = int(slots.size());
+        std::array<Part, kernels::projection_tokens> parts{};
+        for (int i = 0; i < b; ++i) {
+            auto& seq = sequences.at(slots[i]);
+            back(seq, seq.position + std::uint32_t(steps));
+            parts[i] = {&seq, i, 1, {}};
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<B*>(draft_state.p) + std::size_t(i) * hidden,
+                                       last_hidden(seq), hidden * sizeof(B),
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+        std::vector<int> at(std::size_t(steps) * b);
+        for (int j = 0; j < steps; ++j) {
+            for (int i = 0; i < b; ++i) {
+                at[std::size_t(j) * b + i] = int(sequences.at(slots[i]).position) - 1 + j;
+            }
+        }
+        auto* ids = static_cast<int*>(draft_ids.p);
+        CUDA_CHECK(
+            cudaMemcpyAsync(ids, anchors.data(), sizeof(int) * b, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), sizeof(int) * at.size(),
+                                   cudaMemcpyHostToDevice, stream));
+        for (int j = 0; j < steps; ++j) {
+            int limit = 0;
+            for (int i = 0; i < b; ++i) { limit = std::max(limit, at[std::size_t(j) * b + i] + 1); }
+            draft_step_batch(Parts(parts).first(b), b, j, limit);
+        }
+        constexpr std::size_t kMaxDraftB = kernels::projection_tokens;
+        auto* token                      = static_cast<int*>(drafted->data());
+        auto* log = static_cast<float*>(drafted->data()) + options.mtp_tokens * kMaxDraftB;
+        const std::size_t total = std::size_t(steps) * b;
+        CUDA_CHECK(cudaMemcpyAsync(token, ids + b, sizeof(int) * total, cudaMemcpyDeviceToHost,
+                                   stream));
+        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * total,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        for (int i = 0; i < b; ++i) {
+            for (int j = 0; j < steps; ++j) {
+                result[i * steps + j]     = token[j * b + i];
+                confidence[i * steps + j] = std::exp(log[j * b + i]);
+            }
+        }
     }
 
     void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
@@ -2571,7 +2723,6 @@ struct Core {
     void together(Indices slots, Tokens input, Indices widths, bool verifies) {
         std::array<Part, kernels::projection_tokens> parts;
         std::array<int, kernels::projection_tokens> at{};
-        static_assert(kernels::projection_tokens <= int(kSpanChunks));
         for (std::size_t i = 0, row = 0; i < slots.size();) {
             int n = 0, count = 0, limit = 0;
             const std::size_t first = i;
@@ -3053,9 +3204,21 @@ Tensor Executor::logits(std::uint32_t rows) const {
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
                      std::span<float> confidence) {
     (*impl_)([&](auto& p) {
-        for (std::size_t i = 0; i < slots.size(); ++i) {
-            p.propose(slots[i], anchors[i], int(steps), drafts.data() + i * steps,
-                      confidence.data() + i * steps);
+        if (slots.size() == 1) {
+            p.propose(slots[0], anchors[0], int(steps), drafts.data(), confidence.data());
+            return;
+        }
+        for (std::size_t off = 0; off < slots.size();) {
+            const std::size_t chunk =
+                std::min<std::size_t>(slots.size() - off, kernels::projection_tokens);
+            if (chunk == 1) {
+                p.propose(slots[off], anchors[off], int(steps), drafts.data() + off * steps,
+                          confidence.data() + off * steps);
+            } else {
+                p.propose_batch(slots.subspan(off, chunk), anchors.subspan(off, chunk), int(steps),
+                                drafts.data() + off * steps, confidence.data() + off * steps);
+            }
+            off += chunk;
         }
     });
 }

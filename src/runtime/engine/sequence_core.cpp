@@ -2393,7 +2393,12 @@ struct SequenceCore<Instance>::Impl {
     // one draft each and lose with three, four lose with one) sets the same bounds here.
     [[nodiscard]] static std::uint32_t round_drafts(std::size_t decoding,
                                                     std::uint32_t widest) noexcept {
-        return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
+        if (decoding <= 1U) { return widest; }
+        if (decoding <= 4U) {
+            const std::uint32_t cap = std::max(1U, 16U / static_cast<std::uint32_t>(decoding) - 1U);
+            return std::min(widest, cap);
+        }
+        return decoding <= 8U ? std::min(widest, 1U) : 0U;
     }
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared

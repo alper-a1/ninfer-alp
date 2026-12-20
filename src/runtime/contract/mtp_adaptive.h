@@ -958,6 +958,7 @@ private:
     // The mode a count no step has reached starts in (see the class comment).
     [[nodiscard]] Prior prior(std::size_t rows) const noexcept {
         const std::size_t at = rows - 1U;
+        if (rows <= 4U) { return {true, false}; }
         for (std::size_t r = 0; r < at; ++r) {
             if (!gates_[r].fresh() && !gates_[r].runs_rounds()) { return {false, true}; }
         }

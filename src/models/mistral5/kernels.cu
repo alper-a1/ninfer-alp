@@ -622,7 +622,7 @@ __global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, co
     constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     int t         = blockIdx.x;
     const B* emb  = static_cast<const B*>(embedding) + std::int64_t(ids ? ids[t] : t) * hidden;
-    const B* prev = t ? current + (t - 1) * hidden : prior;
+    const B* prev = prior ? (t ? current + (t - 1) * hidden : prior) : current + t * hidden;
     const B* x    = blockIdx.y ? prev : emb;
     const B* norm = static_cast<const B*>(blockIdx.y ? norm_h : norm_e);
     float4 z[turns];

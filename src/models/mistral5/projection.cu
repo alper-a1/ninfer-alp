@@ -232,6 +232,120 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     }
 }
 
+// Double-buffered K-chunk SMEM projection for medium batches (n = 5..16): stages only 2 * N * 256
+// BF16s (8 KiB for N=8, 16 KiB for N=16) so Volta sm_70 keeps 4 warps/block and zero x-register spill.
+template <int N, Form F>
+__device__ __forceinline__ void project_rows_chunked(const Projection& part, int first,
+                                                     const B* __restrict__ x, int cols, int n) {
+    const int lane = threadIdx.x & 31, chunks = cols / kChunk;
+    const std::int64_t row_bytes = F == Form::Coded ? chunks * ops::detail::kCodedBytes<kChunk>
+                                   : F == Form::Mxfp8 ? std::int64_t(cols)
+                                                      : std::int64_t(cols) * 2;
+    const auto* w   = static_cast<const unsigned char*>(part.weights.data) + first * row_bytes;
+    const auto* src = reinterpret_cast<const uint4*>(x);
+    extern __shared__ uint4 staged[]; // 2 * N * 32 uint4s
+
+    const auto load_w = [&](Columns<F>& dst, int c) {
+        if (c >= chunks) { return; }
+#pragma unroll
+        for (int r = 0; r < kWarpRows; ++r) {
+            if (first + r >= part.rows) { continue; }
+            if constexpr (F == Form::Mxfp8) {
+                dst.load(w, static_cast<const unsigned char*>(part.weights.scales), first + r, r,
+                         cols, c, lane);
+            } else {
+                dst.load(w, r, cols, c, lane);
+            }
+        }
+    };
+    const auto load_x = [&](int buf, int c) {
+        if (c >= chunks) { return; }
+        uint4* dst      = staged + buf * (N * 32);
+        const int total = n * 32;
+        const int col8  = cols / 8;
+        for (int idx = int(threadIdx.x); idx < total; idx += int(blockDim.x)) {
+            const int t = idx >> 5;
+            const int l = idx & 31;
+            dst[idx]    = src[t * col8 + 32 * c + l];
+        }
+    };
+
+    float sum[kWarpRows][N] = {};
+    Columns<F> w_cur{}, w_nxt{};
+    load_w(w_cur, 0);
+    load_x(0, 0);
+    __syncthreads();
+
+    for (int c = 0; c < chunks; ++c) {
+        const int cur = c & 1, nxt = cur ^ 1;
+        load_w(w_nxt, c + 1);
+        load_x(nxt, c + 1);
+        float2 wv[kWarpRows][4];
+#pragma unroll
+        for (int r = 0; r < kWarpRows; ++r) {
+            if constexpr (F == Form::Mxfp8) {
+                w_cur.values(r, wv[r]);
+            } else {
+                const uint4 words = w_cur.words(r, lane);
+                wv[r][0] = pair_of(words.x), wv[r][1] = pair_of(words.y);
+                wv[r][2] = pair_of(words.z), wv[r][3] = pair_of(words.w);
+            }
+        }
+        const uint4* sbuf = staged + cur * (N * 32);
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            if (t >= n) { continue; }
+            const uint4 in = sbuf[t * 32 + lane];
+            const float2 p = pair_of(in.x), q = pair_of(in.y), s = pair_of(in.z), u = pair_of(in.w);
+#pragma unroll
+            for (int r = 0; r < kWarpRows; ++r) {
+                const float2 a = wv[r][0], b = wv[r][1], d = wv[r][2], e = wv[r][3];
+                float f = sum[r][t];
+                f = fmaf(a.x, p.x, f), f = fmaf(a.y, p.y, f);
+                f = fmaf(b.x, q.x, f), f = fmaf(b.y, q.y, f);
+                f = fmaf(d.x, s.x, f), f = fmaf(d.y, s.y, f);
+                f = fmaf(e.x, u.x, f), f = fmaf(e.y, u.y, f);
+                sum[r][t] = f;
+            }
+        }
+        __syncthreads();
+        w_cur = w_nxt;
+    }
+#pragma unroll
+    for (int r = 0; r < kWarpRows; ++r) {
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const float z = warp_sum(sum[r][t]);
+            if (lane || t >= n || first + r >= part.rows) { continue; }
+            const std::int64_t at = std::int64_t(t) * part.rows + first + r;
+            if (part.fp32) {
+                static_cast<float*>(part.out)[at] = z;
+            } else {
+                static_cast<B*>(part.out)[at] = __float2bfloat16_rn(z);
+            }
+        }
+    }
+}
+
+template <int N, bool Mxfp8>
+__global__ void __launch_bounds__(128)
+    project_chunked_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
+    constexpr int kRows = 4 * kWarpRows;
+    int tile = blockIdx.x, which = 0;
+    while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
+        tile -= (parts.at[which++].rows + kRows - 1) / kRows;
+    }
+    const Projection& part = parts.at[which];
+    const int first        = tile * kRows + (threadIdx.x >> 5) * kWarpRows;
+    if (part.weights.coded) {
+        project_rows_chunked<N, Form::Coded>(part, first, x, cols, n);
+    } else if (Mxfp8 && part.weights.scales) {
+        project_rows_chunked<N, Form::Mxfp8>(part, first, x, cols, n);
+    } else {
+        project_rows_chunked<N, Form::Words>(part, first, x, cols, n);
+    }
+}
+
 // A block's warps: four with the inputs staged, eight without.
 template <bool S>
 constexpr int kWarps = S ? 4 : 8;
@@ -288,8 +402,16 @@ void launch_projection(const Parts& parts, bool coded, const B* x, int cols, int
     const std::size_t staged = std::size_t(n) * cols * sizeof(B);
     if (n <= 4 && staged <= kStagedBytes) {
         launch_projection<Mxfp8, true>(parts, coded, x, cols, n, staged, stream);
-    } else {
+    } else if (n <= 4) {
         launch_projection<Mxfp8, false>(parts, coded, x, cols, n, 0, stream);
+    } else if (n <= 8) {
+        const int blocks = blocks_of(parts, 4 * kWarpRows);
+        project_chunked_kernel<8, Mxfp8><<<blocks, 128, 2 * 8 * 32 * sizeof(uint4), stream>>>(
+            parts, x, cols, n);
+    } else {
+        const int blocks = blocks_of(parts, 4 * kWarpRows);
+        project_chunked_kernel<16, Mxfp8><<<blocks, 128, 2 * 16 * 32 * sizeof(uint4), stream>>>(
+            parts, x, cols, n);
     }
 }
 
@@ -555,7 +677,7 @@ void p2p_wait(unsigned* local_flag, cudaStream_t stream) {
 void p2p_wait_add_fp32_to_bf16(unsigned* local_flag, B* dst, const float* a, const float* b,
                                std::int64_t count, cudaStream_t stream) {
     if (count <= 0) { return; }
-    if (count <= 32768) {
+    if (count <= 65536) {
         p2p_wait_add_fp32_to_bf16_single_kernel<<<1, 256, 0, stream>>>(local_flag, dst, a, b, count);
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -567,7 +689,7 @@ void p2p_wait_add_fp32_to_bf16(unsigned* local_flag, B* dst, const float* a, con
 void p2p_wait_add_bf16(unsigned* local_flag, B* dst, const B* src, std::int64_t count,
                        cudaStream_t stream) {
     if (count <= 0) { return; }
-    if (count <= 32768) {
+    if (count <= 65536) {
         p2p_wait_add_bf16_single_kernel<<<1, 256, 0, stream>>>(local_flag, dst, src, count);
         CUDA_CHECK(cudaGetLastError());
         return;
