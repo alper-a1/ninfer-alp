@@ -2214,7 +2214,7 @@ struct Core {
     }
 
     // A call whose pairs run one by one, in two stages around the transfer of missing experts.
-    bool narrow(int n) const { return n * routes < kernels::grouped_pairs; }
+    bool narrow(int n) const { return n * routes <= kernels::grouped_pairs; }
 
     void route(const Layer& l, const B* in, B* down, int n) {
         auto* ids  = static_cast<int*>(indices.p);
@@ -2319,7 +2319,8 @@ struct Core {
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n,
-                      unsigned* sym_call = nullptr, const B* extra_r0 = nullptr) {
+                      unsigned* sym_call = nullptr, const B* extra_r0 = nullptr,
+                      cudaEvent_t extra_wait_ev = nullptr) {
         const int dim = l.kind == '-' ? G::mlp : width;
         if (!dense_p2p && !dense_exchange) {
             linear(l.up, x, tmp, dim, hidden, n);
@@ -2382,6 +2383,9 @@ struct Core {
             linear(l.down, tmp, y0, hidden, half, n, true);
             if (dense_p2p) {
                 if (use_sym) {
+                    if (extra_wait_ev) {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, extra_wait_ev, 0));
+                    }
                     kernels::p2p_ring2_allreduce_fp32_to_bf16(
                         static_cast<std::uint64_t*>(r0_ring_in.p),
                         static_cast<std::uint64_t*>(peers[1].ring_in.p), y0, y, n * hidden,
@@ -2632,7 +2636,7 @@ struct Core {
     }
 
     // Async parallel routed MoE overlapped with mixer() on Rank 0 sym_moe_stream & Rank 1 moe_stream.
-    B* launch_routed_async(const Layer& l, const B* down, int n) {
+    void launch_routed_async(const Layer& l, const B* down, B* routed, int n) {
         const auto* share        = static_cast<const float*>(weights.p);
         const auto* ids          = static_cast<const int*>(indices.p);
         const std::size_t pairs  = std::size_t(n) * routes;
@@ -2693,13 +2697,9 @@ struct Core {
         kernels::p2p_wait(static_cast<unsigned*>(p2p_r0_flag.p), sym_moe_stream);
         kernels::combine_add_norm<G>(l, products0, share, static_cast<const int*>(local.p),
                                      p2p_r0_recv.p, true, moe_tmp, n, routes, sym_moe_stream);
+        const kernels::Projection exp_proj{l.expand, routed, hidden, false};
+        kernels::project(&exp_proj, 1, moe_tmp, latent, n, sym_moe_stream);
         CUDA_CHECK(cudaEventRecord(sym_moe_join_ev, sym_moe_stream));
-        return moe_tmp;
-    }
-
-    void join_routed_async(const Layer& l, const B* moe_sum, B* routed, int n) {
-        CUDA_CHECK(cudaStreamWaitEvent(stream, sym_moe_join_ev, 0));
-        linear(l.expand, moe_sum, routed, hidden, latent, n);
     }
 
     // The routed experts after route(): `sum` takes their latent sum.
@@ -3157,7 +3157,7 @@ struct Core {
                     l.bank >= 0 && l.kind != '-' && !forked && !ranges.empty() && sym_moe_stream &&
                     peer.moe_stream && (!delivery || delivery->fully_resident()) &&
                     (!peer.delivery || peer.delivery->fully_resident());
-                B* async_moe_sum = nullptr;
+                bool async_moe_launched = false;
                 if (l.bank >= 0) {
                     connect(residual,
                             {{l.shortcut, l.pre_norm, routed}, l.kind != '-' ? mixer_input : ffn_input},
@@ -3167,7 +3167,8 @@ struct Core {
                     } else {
                         route(l, routed, down, n);
                         if (async_moe && !call.cpu) {
-                            async_moe_sum = launch_routed_async(l, down, n);
+                            launch_routed_async(l, down, routed, n);
+                            async_moe_launched = true;
                         }
                     }
                 } else {
@@ -3201,15 +3202,16 @@ struct Core {
                     }
                 }
                 if (l.kind == '-' || l.bank >= 0) {
-                    const B* extra_r0 = nullptr;
-                    if (async_moe_sum) {
-                        join_routed_async(l, async_moe_sum, routed, n);
-                        extra_r0 = routed;
+                    const B* extra_r0         = nullptr;
+                    cudaEvent_t extra_wait_ev = nullptr;
+                    if (async_moe_launched) {
+                        extra_r0      = routed;
+                        extra_wait_ev = sym_moe_join_ev;
                     } else if (l.bank >= 0 && !forked && !ranges.empty() && !call.cpu) {
                         routed_experts_sym_p2p(l, down, routed, tmp, n);
                         extra_r0 = routed;
                     }
-                    feed_forward(l, x, y, tmp, n, &sym_call, extra_r0);
+                    feed_forward(l, x, y, tmp, n, &sym_call, extra_r0, extra_wait_ev);
                     if (l.bank >= 0 && !extra_r0) {
                         if (forked) {
                             join_experts();
