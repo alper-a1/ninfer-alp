@@ -231,8 +231,9 @@ struct Core {
     std::size_t slot = 0;     // the exchange's, of the call that runs
     // The first sequence's decode step (index 0) and verifications of two to kGraphTokens tokens,
     // and each of its draft steps.
-    static constexpr std::uint32_t kGraphTokens = 4;
+    static constexpr std::uint32_t kGraphTokens = 16;
     std::vector<DecodeGraphExecutable> graphs, draft_graphs;
+    bool graphs_resident = false;
     // Reads a narrow call's weights into the L2 cache beside the kernels before those that take
     // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
     std::unique_ptr<models::WeightReadAhead> ahead;
@@ -490,8 +491,12 @@ struct Core {
             ops::sealed::load_sparse(options.sealed_kv);
         }
         if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
-            constexpr std::size_t kMost = std::size_t(1) << 30;
-            trail_rows = drafts * recurrent_bytes() * options.sequences <= kMost ? drafts : 1;
+            constexpr std::size_t kMostPerGpu = std::size_t(768) << 20;
+            const std::size_t per_gpu = std::max(rank0_recurrent_bytes(), peer_recurrent_bytes());
+            const std::size_t fit     = per_gpu && options.sequences
+                                            ? kMostPerGpu / (per_gpu * options.sequences)
+                                            : drafts;
+            trail_rows = std::max<std::size_t>(1, std::min(drafts, fit));
             replays    = trail_rows < drafts;
         }
         image_floors.assign(options.sequences);
@@ -2095,12 +2100,14 @@ struct Core {
             ops::gguf::moe_local_experts(ids, n * routes, 0, int(ranges[0].second),
                                          static_cast<int*>(local.p), stream);
         }
-        if (delivery) {
+        if (delivery && !delivery->fully_resident()) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(latent, n)};
             call = delivery->begin(l.bank, held, n * routes, stream,
                                    cpu_experts && narrow(n)
                                        ? std::span(&input, 1)
                                        : std::span<const ExpertDelivery::Input>());
+        } else {
+            call = {};
         }
     }
 
@@ -2110,6 +2117,16 @@ struct Core {
                               int count, const int* ids, const B* x, B* intermediate, B* products,
                               void* workspace, int n, cudaStream_t on) {
         const auto table = from.tables(l.bank);
+        if (from.fully_resident()) {
+            if (narrow(n)) {
+                kernels::narrow_experts<G>(l, table, count, ids, x, intermediate, products, n,
+                                           routes, on);
+            } else {
+                kernels::expert_products<G>(l, table, count, ids, x, intermediate, products,
+                                            workspace, n, routes, on, fast_experts);
+            }
+            return;
+        }
         if (narrow(n)) {
             kernels::narrow_experts<G>(l, table, count, c.cached_ids, x, intermediate, products, n,
                                        routes, on);
@@ -2315,7 +2332,7 @@ struct Core {
             ops::gguf::moe_local_experts(pids, int(pairs), int(first), int(last), mine,
                                          peer.stream);
             ExpertDelivery::Call pc{};
-            if (peer.delivery) {
+            if (peer.delivery && !peer.delivery->fully_resident()) {
                 pc = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
             }
             auto* raw_prod = static_cast<B*>(peer.moe_products.p);
@@ -2434,8 +2451,11 @@ struct Core {
                             static_cast<B*>(peer.intermediate.p), static_cast<B*>(peer.p2p_out.p),
                             peer.workspace.p, n, routes, peer.stream, fast_experts);
                     } else {
-                        const auto c =
-                            peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
+                        const ExpertDelivery::Call c =
+                            peer.delivery->fully_resident()
+                                ? ExpertDelivery::Call{}
+                                : peer.delivery->begin(l.bank, mine, std::uint32_t(pairs),
+                                                       peer.stream);
                         held_products(l, *peer.delivery, c, int(last - first), mine,
                                       reinterpret_cast<const B*>(input),
                                       static_cast<B*>(peer.intermediate.p),
@@ -2742,7 +2762,7 @@ struct Core {
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         for (int j = 0; j < steps; ++j) {
-            if (slot == 0 && std::size_t(j) < draft_graphs.size()) {
+            if (slot == 0 && graphs_valid() && std::size_t(j) < draft_graphs.size()) {
                 draft_graphs[j].launch(stream);
             } else {
                 draft_step(seq, j, at[j] + 1);
@@ -2910,10 +2930,23 @@ struct Core {
         }
     }
 
-    // The trail a verification of `slot` writes.
-    kernels::Trail trail(std::uint32_t slot) {
+    bool needs_replay(std::uint32_t width) const noexcept {
+        return width > trail_rows + 1;
+    }
+
+    bool graphs_valid() const noexcept {
+        if (!graphs_resident) { return true; }
+        if (delivery && !delivery->fully_resident()) { return false; }
+        if (peers.size() > 1 && peers[1].delivery && !peers[1].delivery->fully_resident()) {
+            return false;
+        }
+        return true;
+    }
+
+    // The trail a verification of `slot` writes (empty only when width exceeds trail_rows + 1).
+    kernels::Trail trail(std::uint32_t slot, std::uint32_t width) {
         auto& s = sequences.at(slot);
-        if (replays) { return {}; }
+        if (needs_replay(width) || !trail_rows) { return {}; }
         return {static_cast<std::byte*>(s.trail.p), s.recurrence.bytes};
     }
 
@@ -2957,8 +2990,9 @@ struct Core {
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         const int n = int(input.size());
-        if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
-            (n == 1 || verifies) && seq.next_image == seq.items.size()) {
+        if (slot == 0 && graphs_valid() && !first && rows == input.size() &&
+            input.size() <= graphs.size() && (n == 1 || verifies) &&
+            seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
         } else {
             span_rows = static_cast<float*>(borrowed.p);
@@ -2966,7 +3000,7 @@ struct Core {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
                                                       std::size_t(n) * span_row);
             }
-            run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
+            run(std::array{Part{&seq, 0, n, verifies ? trail(slot, std::uint32_t(n)) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
             span_rows      = nullptr;
             prompt_scratch = nullptr;
@@ -2992,7 +3026,7 @@ struct Core {
                 }
                 at[count]      = int(s.position);
                 parts[count++] = {&s, n, int(widths[i]),
-                                  verifies ? trail(slots[i]) : kernels::Trail{}};
+                                  verifies ? trail(slots[i], widths[i]) : kernels::Trail{}};
                 n += int(widths[i]);
                 limit = std::max(limit, int(s.position + widths[i]));
             }
@@ -3269,8 +3303,19 @@ void Executor::warm_up() {
         using Run = std::remove_reference_t<decltype(p)>;
         p.load_prompt_kernels();
         for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
+        if (p.delivery) {
+            std::vector<ExpertDelivery*> targets;
+            targets.push_back(p.delivery.get());
+            for (std::size_t r = 1; r < p.peers.size(); ++r) {
+                targets.push_back(p.peers[r].delivery.get());
+            }
+            ExpertDelivery::preload_ranks(targets);
+        }
         if (options().cuda_graphs) {
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+            p.graphs_resident =
+                (p.delivery && p.delivery->fully_resident()) ||
+                (p.peers.size() > 1 && p.peers[1].delivery && p.peers[1].delivery->fully_resident());
             const auto record = [&](auto&& body) {
                 DecodeGraphDefinition definition;
                 definition.capture(p.stream, body);
@@ -3285,7 +3330,7 @@ void Executor::warm_up() {
             const std::uint32_t most = std::min(drafts + 1, Run::kGraphTokens);
             for (std::uint32_t n = 1; n <= most; ++n) {
                 const typename Run::Part part{&seq, 0, int(n),
-                                              n == 1 ? kernels::Trail{} : p.trail(0)};
+                                              n == 1 ? kernels::Trail{} : p.trail(0, n)};
                 p.graphs.push_back(record(
                     [&] { p.run(typename Run::Parts(&part, 1), int(n), limit, int(n), 0); }));
             }
@@ -3488,7 +3533,13 @@ void Executor::verify(Indices slots, Tokens input, Indices widths) {
             auto& s         = p.sequences.at(slots[i]);
             const auto part = input.subspan(first, widths[i]);
             s.proposed.assign(part.begin(), part.end());
-            if (p.replays) { p.copy(s.recurrence, s.trail, s.recurrence.bytes); }
+            if (p.needs_replay(widths[i])) {
+                p.copy(s.recurrence, s.trail, s.recurrence.bytes);
+                if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
+                    auto& ps = p.peers[1].seqs[slots[i]];
+                    p.peer_copy(ps.recurrence, ps.trail, ps.recurrence.bytes);
+                }
+            }
             first += widths[i];
         }
         p.together(slots, input, widths, true);
@@ -3506,7 +3557,7 @@ void Executor::commit(Indices slots, Indices kept) {
             const auto at       = std::exchange(s.hold_wanted, std::nullopt);
             const bool inside   = at && *at > base && *at <= end;
             const bool midround = inside && *at < end;
-            if (p.replays && (kept[i] < width || midround)) {
+            if (p.needs_replay(width) && (kept[i] < width || midround)) {
                 // The trail keeps the state before the round: the kept tokens run again, in two
                 // parts around a hold among them.
                 s.position = base;

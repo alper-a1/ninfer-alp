@@ -469,7 +469,7 @@ struct ExpertDelivery::Impl {
     bool all_resident = false;
 
     [[nodiscard]] bool can_preload_all() const noexcept {
-        if (options.elastic || released || pools.empty()) { return false; }
+        if (released || pools.empty()) { return false; }
         for (const auto& pool : pools) {
             if (pool.count < pool.capacity) { return false; }
         }
@@ -2756,7 +2756,9 @@ std::uint64_t ExpertDelivery::shrink_cache(std::uint64_t bytes) {
     drain();
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
-    return p.shrink(bytes);
+    const auto freed = p.shrink(bytes);
+    if (freed > 0) { p.all_resident = false; }
+    return freed;
 }
 
 std::uint64_t ExpertDelivery::grow_cache() {
