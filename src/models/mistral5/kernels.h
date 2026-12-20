@@ -124,6 +124,13 @@ template <class G>
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
              int routes, cudaStream_t stream);
 template <class G>
+void combine_local(const B* products, const float* weights, const int* local_ids, void* partial,
+                   bool fp32, int n, int routes, cudaStream_t stream);
+template <class G>
+void combine_add_norm(const Layer& layer, const B* products0, const float* weights,
+                      const int* local_ids0, const void* partial1, bool fp32, B* result, int n,
+                      int routes, cudaStream_t stream);
+template <class G>
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      int routes, cudaStream_t stream, bool fast = false);
@@ -278,6 +285,10 @@ void concat_halves(B* dst, const B* left, const B* right, int half_cols, int row
                    cudaStream_t stream);
 void p2p_push(void* peer_dst, const void* local_src, std::size_t bytes, unsigned* local_done,
               unsigned* peer_flag, cudaStream_t stream);
+void p2p_push_fused_down(void* peer_dst, const void* x, std::size_t x_b, const void* down,
+                         std::size_t down_b, const void* ids, std::size_t ids_b,
+                         const void* weights, std::size_t wt_b, unsigned* local_done,
+                         unsigned* peer_flag, cudaStream_t stream);
 void p2p_wait(unsigned* local_flag, cudaStream_t stream);
 void p2p_wait_add_fp32_to_bf16(unsigned* local_flag, B* dst, const float* a, const float* b,
                                std::int64_t count, cudaStream_t stream);

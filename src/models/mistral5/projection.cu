@@ -659,6 +659,83 @@ __global__ void p2p_wait_add_bf16_single_kernel(unsigned* local_flag, B* __restr
 
 } // namespace
 
+__global__ void p2p_push_fused_down_single_kernel(uint4* __restrict__ dst,
+                                                  const uint4* __restrict__ x, std::size_t xv,
+                                                  const uint4* __restrict__ down, std::size_t dv,
+                                                  const uint4* __restrict__ ids, std::size_t iv,
+                                                  const uint4* __restrict__ wt, std::size_t wv,
+                                                  unsigned* peer_flag) {
+    const std::size_t total = xv + dv + iv + wv;
+    for (std::size_t i = threadIdx.x; i < total; i += blockDim.x) {
+        if (i < xv) {
+            dst[i] = x[i];
+        } else if (i < xv + dv) {
+            dst[i] = down[i - xv];
+        } else if (i < xv + dv + iv) {
+            dst[i] = ids[i - xv - dv];
+        } else {
+            dst[i] = wt[i - xv - dv - iv];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *reinterpret_cast<volatile unsigned*>(peer_flag) = 1U;
+    }
+}
+
+__global__ void p2p_push_fused_down_multi_kernel(uint4* __restrict__ dst,
+                                                 const uint4* __restrict__ x, std::size_t xv,
+                                                 const uint4* __restrict__ down, std::size_t dv,
+                                                 const uint4* __restrict__ ids, std::size_t iv,
+                                                 const uint4* __restrict__ wt, std::size_t wv,
+                                                 unsigned* local_done, unsigned* peer_flag) {
+    const std::size_t total  = xv + dv + iv + wv;
+    const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+    for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
+        if (i < xv) {
+            dst[i] = x[i];
+        } else if (i < xv + dv) {
+            dst[i] = down[i - xv];
+        } else if (i < xv + dv + iv) {
+            dst[i] = ids[i - xv - dv];
+        } else {
+            dst[i] = wt[i - xv - dv - iv];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const unsigned prev = atomicAdd(local_done, 1U);
+        if (prev + 1U == gridDim.x) {
+            *local_done                                      = 0U;
+            *reinterpret_cast<volatile unsigned*>(peer_flag) = 1U;
+        }
+    }
+}
+
+void p2p_push_fused_down(void* peer_dst, const void* x, std::size_t x_b, const void* down,
+                         std::size_t down_b, const void* ids, std::size_t ids_b,
+                         const void* weights, std::size_t wt_b, unsigned* local_done,
+                         unsigned* peer_flag, cudaStream_t stream) {
+    const std::size_t xv = x_b / sizeof(uint4), dv = down_b / sizeof(uint4),
+                      iv = ids_b / sizeof(uint4), wv = wt_b / sizeof(uint4);
+    const std::size_t total = xv + dv + iv + wv;
+    if (total <= 4096) {
+        p2p_push_fused_down_single_kernel<<<1, 256, 0, stream>>>(
+            static_cast<uint4*>(peer_dst), static_cast<const uint4*>(x), xv,
+            static_cast<const uint4*>(down), dv, static_cast<const uint4*>(ids), iv,
+            static_cast<const uint4*>(weights), wv, peer_flag);
+    } else {
+        const unsigned blocks = unsigned(std::min<std::size_t>((total + 255) / 256, 80));
+        p2p_push_fused_down_multi_kernel<<<blocks, 256, 0, stream>>>(
+            static_cast<uint4*>(peer_dst), static_cast<const uint4*>(x), xv,
+            static_cast<const uint4*>(down), dv, static_cast<const uint4*>(ids), iv,
+            static_cast<const uint4*>(weights), wv, local_done, peer_flag);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void p2p_push(void* peer_dst, const void* local_src, std::size_t bytes, unsigned* local_done,
               unsigned* peer_flag, cudaStream_t stream) {
     const std::size_t vecs = bytes / sizeof(uint4);

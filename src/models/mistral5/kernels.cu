@@ -838,10 +838,91 @@ void expert_products(const Layer& l, const void* const* table, int count, const 
     }
 }
 
+template <class G, bool Fp32>
+__global__ void combine_local_kernel(const B* __restrict__ products, const float* __restrict__ weights,
+                                     const int* __restrict__ local_ids, void* __restrict__ partial,
+                                     int routes) {
+    constexpr int latent = G::latent, turns = latent / 256;
+    const int t = int(blockIdx.x);
+    for (int j = 0; j < turns; ++j) {
+        const int i = j * 256 + int(threadIdx.x);
+        float z     = 0.f;
+        for (int k = 0; k < routes; ++k) {
+            const int pair = t * routes + k;
+            if (local_ids[pair] >= 0) {
+                z += weights[pair] * get(products, pair * latent + i);
+            }
+        }
+        if constexpr (Fp32) {
+            static_cast<float*>(partial)[t * latent + i] = z;
+        } else {
+            static_cast<B*>(partial)[t * latent + i] = __float2bfloat16_rn(z);
+        }
+    }
+}
+
+template <class G, bool Fp32>
+__global__ void combine_add_norm_kernel(const B* __restrict__ products0,
+                                        const float* __restrict__ weights,
+                                        const int* __restrict__ local_ids0,
+                                        const void* __restrict__ partial1, Weight norm,
+                                        B* __restrict__ y, int routes) {
+    constexpr int latent = G::latent, turns = latent / 256;
+    const int t = int(blockIdx.x);
+    float vals[turns], sq = 0.f;
+    for (int j = 0; j < turns; ++j) {
+        const int i = j * 256 + int(threadIdx.x);
+        float z     = Fp32 ? static_cast<const float*>(partial1)[t * latent + i]
+                           : get(static_cast<const B*>(partial1), t * latent + i);
+        for (int k = 0; k < routes; ++k) {
+            const int pair = t * routes + k;
+            if (local_ids0[pair] >= 0) {
+                z += weights[pair] * get(products0, pair * latent + i);
+            }
+        }
+        vals[j] = z;
+        sq += z * z;
+    }
+    const float inv = rsqrtf(reduce(sq) / latent + 1e-5f);
+    for (int j = 0; j < turns; ++j) {
+        const int i       = j * 256 + int(threadIdx.x);
+        y[t * latent + i] = __float2bfloat16_rn(vals[j] * inv * get(norm, i));
+    }
+}
+
 template <class G>
 void combine(const Layer& l, const B* products, const float* weights, B* result, int n,
              int routes, cudaStream_t stream) {
     combine_kernel<G><<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result, routes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+void combine_local(const B* products, const float* weights, const int* local_ids, void* partial,
+                   bool fp32, int n, int routes, cudaStream_t stream) {
+    if (fp32) {
+        combine_local_kernel<G, true><<<n, 256, 0, stream>>>(products, weights, local_ids, partial,
+                                                             routes);
+    } else {
+        combine_local_kernel<G, false><<<n, 256, 0, stream>>>(products, weights, local_ids, partial,
+                                                              routes);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+void combine_add_norm(const Layer& l, const B* products0, const float* weights,
+                      const int* local_ids0, const void* partial1, bool fp32, B* result, int n,
+                      int routes, cudaStream_t stream) {
+    if (fp32) {
+        combine_add_norm_kernel<G, true><<<n, 256, 0, stream>>>(products0, weights, local_ids0,
+                                                                partial1, l.latent_norm, result,
+                                                                routes);
+    } else {
+        combine_add_norm_kernel<G, false><<<n, 256, 0, stream>>>(products0, weights, local_ids0,
+                                                                 partial1, l.latent_norm, result,
+                                                                 routes);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1244,6 +1325,10 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void expert_products<G>(const Layer&, const void* const*, int, const int*,           \
                                      const B*, B*, B*, void*, int, int, cudaStream_t, bool);      \
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
+    template void combine_local<G>(const B*, const float*, const int*, void*, bool, int, int,     \
+                                   cudaStream_t);                                                 \
+    template void combine_add_norm<G>(const Layer&, const B*, const float*, const int*,           \
+                                      const void*, bool, B*, int, int, cudaStream_t);             \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \
     template void attend_sealed<G>(Attention, void*, const PagedKVLayerView&, const int*, int, int, \
