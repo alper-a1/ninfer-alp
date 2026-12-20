@@ -198,7 +198,9 @@ struct Core {
         cudaStream_t stream            = nullptr;
         cudaStream_t dense_stream      = nullptr;
         cudaStream_t p2p_dma_up_stream = nullptr;
+        cudaStream_t moe_stream        = nullptr;
         cudaEvent_t dense_sync_ev      = nullptr;
+        cudaEvent_t moe_sync_ev        = nullptr;
         cudaEvent_t p2p_y1_ready_ev    = nullptr;
         cudaEvent_t p2p_y1_dma_ev      = nullptr;
         cudaEvent_t p2p_z1_ready_ev    = nullptr;
@@ -208,7 +210,7 @@ struct Core {
         DeviceBuffer dense_tmp, dense_words, dense_products32, branch;
         DeviceBuffer p2p_in, p2p_out, p2p_flag, p2p_done;
         DeviceBuffer ring_in, ring_tag;
-        DeviceBuffer sym_streams, sym_x, sym_y, sym_routed, sym_tokens, sym_conn_buf;
+        DeviceBuffer sym_streams, sym_x, sym_y, sym_routed, sym_tokens, sym_conn_buf, moe_z_out;
         std::vector<std::pair<Connection, Connection>> sym_conns;
         Weight sym_readout{}, sym_norm{};
         std::vector<PeerSeq> seqs;
@@ -224,7 +226,10 @@ struct Core {
     DeviceBuffer p2p_r0_recv, p2p_r0_flag, p2p_r0_done;
     DeviceBuffer r0_ring_in, r0_ring_tag;
     bool dense_p2p            = false;
-    bool sym_ring             = false;
+    bool sym_ring                 = false;
+    cudaStream_t sym_moe_stream   = nullptr;
+    cudaEvent_t sym_moe_fork_ev   = nullptr;
+    cudaEvent_t sym_moe_join_ev   = nullptr;
     cudaEvent_t rank0_sync_ev = nullptr;
     cudaStream_t p2p_dma_down_stream = nullptr; // copy-engine prefill DMA Rank 0 -> Rank 1
     cudaEvent_t p2p_dma_ev0          = nullptr; // eager prefill DMA Rank 0 -> Rank 1
@@ -714,6 +719,9 @@ struct Core {
                         reserve(r0_ring_tag, 256);
                         CUDA_CHECK(cudaMemsetAsync(r0_ring_in.p, 0, ring_bytes, stream));
                         CUDA_CHECK(cudaMemsetAsync(r0_ring_tag.p, 0, 256, stream));
+                        CUDA_CHECK(cudaStreamCreateWithFlags(&sym_moe_stream, cudaStreamNonBlocking));
+                        CUDA_CHECK(cudaEventCreateWithFlags(&sym_moe_fork_ev, cudaEventDisableTiming));
+                        CUDA_CHECK(cudaEventCreateWithFlags(&sym_moe_join_ev, cudaEventDisableTiming));
                     }
                 } else {
                     dense_exchange =
@@ -769,6 +777,9 @@ struct Core {
                             peer.sym_y       = DeviceBuffer(max_t * hidden * sizeof(B));
                             peer.sym_routed  = DeviceBuffer(max_t * hidden * sizeof(B));
                             peer.sym_tokens  = DeviceBuffer(max_t * sizeof(int));
+                            peer.moe_z_out   = DeviceBuffer(max_t * latent * sizeof(float));
+                            CUDA_CHECK(cudaStreamCreateWithFlags(&peer.moe_stream, cudaStreamNonBlocking));
+                            CUDA_CHECK(cudaEventCreateWithFlags(&peer.moe_sync_ev, cudaEventDisableTiming));
                             // Mirror tiny Connection vectors (~500 KiB total) to Rank 1
                             const std::size_t vec3_b = 16; // 3 BF16 rounded to 16 B
                             const std::size_t norm_b = std::size_t(hidden) * sizeof(B);
@@ -963,6 +974,12 @@ struct Core {
                 peer.sym_routed       = {};
                 peer.sym_tokens       = {};
                 peer.sym_conn_buf     = {};
+                peer.moe_z_out        = {};
+                if (peer.moe_stream) {
+                    (void)ninfer::wait_for_stream(peer.moe_stream);
+                    (void)cudaStreamDestroy(peer.moe_stream);
+                }
+                if (peer.moe_sync_ev) { (void)cudaEventDestroy(peer.moe_sync_ev); }
                 peer.dense_tmp        = {};
                 peer.dense_words      = {};
                 peer.dense_products32 = {};
@@ -994,6 +1011,12 @@ struct Core {
         if (p2p_x_ready_ev) { (void)cudaEventDestroy(p2p_x_ready_ev); }
         if (p2p_x_dma_ev) { (void)cudaEventDestroy(p2p_x_dma_ev); }
         if (p2p_rest_dma_ev) { (void)cudaEventDestroy(p2p_rest_dma_ev); }
+        if (sym_moe_stream) {
+            (void)ninfer::wait_for_stream(sym_moe_stream);
+            (void)cudaStreamDestroy(sym_moe_stream);
+        }
+        if (sym_moe_fork_ev) { (void)cudaEventDestroy(sym_moe_fork_ev); }
+        if (sym_moe_join_ev) { (void)cudaEventDestroy(sym_moe_join_ev); }
         if (p2p_dma_ev0) { (void)cudaEventDestroy(p2p_dma_ev0); }
         dense_exchange.reset();
         exchange.reset();
@@ -1562,6 +1585,9 @@ struct Core {
         CUDA_CHECK(cudaEventRecord(rank0_sync_ev, stream));
         RankBinding bind(device, 1);
         CUDA_CHECK(cudaStreamWaitEvent(peers[1].dense_stream, rank0_sync_ev, 0));
+        if (peers[1].moe_stream) {
+            CUDA_CHECK(cudaStreamWaitEvent(peers[1].moe_stream, rank0_sync_ev, 0));
+        }
     }
 
     void join_dense_p2p() {
@@ -1569,8 +1595,14 @@ struct Core {
         {
             RankBinding bind(device, 1);
             CUDA_CHECK(cudaEventRecord(peers[1].dense_sync_ev, peers[1].dense_stream));
+            if (peers[1].moe_stream && peers[1].moe_sync_ev) {
+                CUDA_CHECK(cudaEventRecord(peers[1].moe_sync_ev, peers[1].moe_stream));
+            }
         }
         CUDA_CHECK(cudaStreamWaitEvent(stream, peers[1].dense_sync_ev, 0));
+        if (peers[1].moe_stream && peers[1].moe_sync_ev) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, peers[1].moe_sync_ev, 0));
+        }
     }
 
     void p2p_send_down(const void* src, std::size_t bytes, bool eager_dma) {
@@ -2586,6 +2618,77 @@ struct Core {
         linear(l.expand, tmp, routed, hidden, latent, n);
     }
 
+    // Async parallel routed MoE overlapped with mixer() on Rank 0 sym_moe_stream & Rank 1 moe_stream.
+    B* launch_routed_async(const Layer& l, const B* down, int n) {
+        const auto* share        = static_cast<const float*>(weights.p);
+        const auto* ids          = static_cast<const int*>(indices.p);
+        const std::size_t pairs  = std::size_t(n) * routes;
+        const std::size_t down_b = std::size_t(n) * latent * sizeof(B);
+        const std::size_t ids_b  = (pairs * sizeof(int) + 15) / 16 * 16;
+        const std::size_t wt_b   = (pairs * sizeof(float) + 15) / 16 * 16;
+        const std::size_t z_b    = std::size_t(n) * latent * sizeof(float);
+        B* end                   = static_cast<B*>(scratch.p) + scratch.bytes / sizeof(B) / 16 * 16;
+        B* moe_tmp               = end - std::size_t(n) * routes * (width + latent);
+        B* products0             = moe_tmp + std::size_t(n) * routes * width;
+        CUDA_CHECK(cudaEventRecord(sym_moe_fork_ev, stream));
+        CUDA_CHECK(cudaStreamWaitEvent(sym_moe_stream, sym_moe_fork_ev, 0));
+        Peer& peer0 = peers[1];
+        kernels::p2p_push_fused_down(peer0.p2p_in.p, nullptr, 0, down, down_b, ids, ids_b, share,
+                                     wt_b, static_cast<unsigned*>(p2p_r0_done.p),
+                                     static_cast<unsigned*>(peer0.p2p_flag.p), sym_moe_stream);
+        {
+            RankBinding bind(device, 1);
+            Peer& peer = peers[1];
+            kernels::p2p_wait(static_cast<unsigned*>(peer.p2p_flag.p), peer.moe_stream);
+            auto* pin        = static_cast<std::byte*>(peer.p2p_in.p);
+            const B* pd      = reinterpret_cast<const B*>(pin);
+            const int* pids  = reinterpret_cast<const int*>(pin + down_b);
+            const float* pwt = reinterpret_cast<const float*>(pin + down_b + ids_b);
+            auto* mine       = static_cast<int*>(peer.local.p);
+            const auto [first, last] = ranges[1];
+            ops::gguf::moe_local_experts(pids, int(pairs), int(first), int(last), mine,
+                                         peer.moe_stream);
+            auto* raw_prod = static_cast<B*>(peer.moe_products.p);
+            if (!peer.delivery) {
+                Layer piece = l;
+                piece.w1    = model.pieces[1][std::size_t(l.bank)].w1;
+                piece.w2    = model.pieces[1][std::size_t(l.bank)].w2;
+                kernels::expert_products<G>(piece, nullptr, int(last - first), mine, pd,
+                                            static_cast<B*>(peer.intermediate.p), raw_prod,
+                                            peer.workspace.p, n, routes, peer.moe_stream,
+                                            fast_experts);
+            } else {
+                held_products(l, *peer.delivery, ExpertDelivery::Call{}, int(last - first), mine,
+                              pd, static_cast<B*>(peer.intermediate.p), raw_prod, peer.workspace.p,
+                              n, peer.moe_stream);
+            }
+            kernels::combine_local<G>(raw_prod, pwt, mine, peer.moe_z_out.p, true, n, routes,
+                                      peer.moe_stream);
+            kernels::p2p_push(p2p_r0_recv.p, peer.moe_z_out.p, z_b,
+                              static_cast<unsigned*>(peer.p2p_done.p),
+                              static_cast<unsigned*>(p2p_r0_flag.p), peer.moe_stream);
+        }
+        if (!delivery) {
+            kernels::expert_products<G>(l, nullptr, int(ranges[0].second),
+                                        static_cast<const int*>(local.p), down, moe_tmp, products0,
+                                        routing.p, n, routes, sym_moe_stream, fast_experts);
+        } else {
+            held_products(l, *delivery, ExpertDelivery::Call{}, int(ranges[0].second),
+                          static_cast<const int*>(local.p), down, moe_tmp, products0, routing.p, n,
+                          sym_moe_stream);
+        }
+        kernels::p2p_wait(static_cast<unsigned*>(p2p_r0_flag.p), sym_moe_stream);
+        kernels::combine_add_norm<G>(l, products0, share, static_cast<const int*>(local.p),
+                                     p2p_r0_recv.p, true, moe_tmp, n, routes, sym_moe_stream);
+        CUDA_CHECK(cudaEventRecord(sym_moe_join_ev, sym_moe_stream));
+        return moe_tmp;
+    }
+
+    void join_routed_async(const Layer& l, const B* moe_sum, B* routed, int n) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, sym_moe_join_ev, 0));
+        linear(l.expand, moe_sum, routed, hidden, latent, n);
+    }
+
     // The routed experts after route(): `sum` takes their latent sum.
     void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n) {
         const auto* share = static_cast<const float*>(weights.p);
@@ -2771,6 +2874,8 @@ struct Core {
         feed_forward(l, x, y, tmp, 1);
         if (forked) {
             join_experts();
+        } else if (dense_p2p && !ranges.empty() && peers.size() == 2 && !call.cpu) {
+            routed_experts_sym_p2p(l, down, routed, tmp, 1);
         } else {
             routed_experts(l, down, x, routed, tmp, 1);
         }
@@ -2871,6 +2976,8 @@ struct Core {
         feed_forward(l, x, y, tmp, n);
         if (forked) {
             join_experts();
+        } else if (dense_p2p && !ranges.empty() && peers.size() == 2 && !call.cpu) {
+            routed_experts_sym_p2p(l, down, routed, tmp, n);
         } else {
             routed_experts(l, down, x, routed, tmp, n);
         }
@@ -3033,6 +3140,11 @@ struct Core {
                 } else {
                     if (peer_pending.connection) { peer_connect({}, n); }
                 }
+                const bool async_moe =
+                    l.bank >= 0 && l.kind != '-' && !forked && !ranges.empty() && sym_moe_stream &&
+                    peer.moe_stream && (!delivery || delivery->fully_resident()) &&
+                    (!peer.delivery || peer.delivery->fully_resident());
+                B* async_moe_sum = nullptr;
                 if (l.bank >= 0) {
                     connect(residual,
                             {{l.shortcut, l.pre_norm, routed}, l.kind != '-' ? mixer_input : ffn_input},
@@ -3041,6 +3153,9 @@ struct Core {
                         fork_experts(l, routed, n);
                     } else {
                         route(l, routed, down, n);
+                        if (async_moe && !call.cpu) {
+                            async_moe_sum = launch_routed_async(l, down, n);
+                        }
                     }
                 } else {
                     connect(residual, {l.kind != '-' ? mixer_input : ffn_input}, n);
@@ -3074,7 +3189,10 @@ struct Core {
                 }
                 if (l.kind == '-' || l.bank >= 0) {
                     const B* extra_r0 = nullptr;
-                    if (l.bank >= 0 && !forked && !ranges.empty() && !call.cpu) {
+                    if (async_moe_sum) {
+                        join_routed_async(l, async_moe_sum, routed, n);
+                        extra_r0 = routed;
+                    } else if (l.bank >= 0 && !forked && !ranges.empty() && !call.cpu) {
                         routed_experts_sym_p2p(l, down, routed, tmp, n);
                         extra_r0 = routed;
                     }
