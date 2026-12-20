@@ -80,7 +80,9 @@ struct Sequence {
     DeviceBuffer recurrence, checkpoint, image;
     // The recurrent state after each token of the last verification but its final one, or before
     // it.
-    DeviceBuffer trail;
+    DeviceBuffer trail; // 1-row fallback checkpoint when round_replays is true
+    std::size_t trail_offset = 0;
+    bool round_replays       = false;
     // Banned words (Options::holds): the state after the first `held_at` tokens, where a hold
     // began; hold_wanted, the position whose state the round that commit() keeps is to leave there.
     DeviceBuffer held;
@@ -211,6 +213,7 @@ struct Core {
         DeviceBuffer p2p_in, p2p_out, p2p_flag, p2p_done;
         DeviceBuffer ring_in, ring_tag;
         DeviceBuffer sym_streams, sym_x, sym_y, sym_routed, sym_tokens, sym_conn_buf, moe_z_out;
+        DeviceBuffer shared_trail;
         std::vector<std::pair<Connection, Connection>> sym_conns;
         Weight sym_readout{}, sym_norm{};
         std::vector<PeerSeq> seqs;
@@ -305,8 +308,10 @@ struct Core {
     // A verification keeps the state after each of its tokens, so that a round that rejects drafts
     // takes the one after its last kept token. With many sequences it keeps only the state before
     // the call (`replays`), and the kept tokens run again.
-    std::size_t trail_rows = 0;
-    bool replays           = false;
+    DeviceBuffer shared_trail;
+    std::size_t shared_trail_rows = 0;
+    std::size_t trail_rows        = 0;
+    bool replays                  = false;
     // A sealed cache (KvForm::Index, docs/maintainer/sealed-kv.md): a target layer's cache holds the
     // rows of its index keys, then the pages of its keys, then those of its values, context_rows
     // positions each; a sequence's edge store holds each layer's first page and its last three. A
@@ -502,13 +507,15 @@ struct Core {
             ops::sealed::load_sparse(options.sealed_kv);
         }
         if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
-            constexpr std::size_t kMostPerGpu = std::size_t(768) << 20;
+            constexpr std::size_t kSharedBudget = std::size_t(800) << 20;
             const std::size_t per_gpu = std::max(rank0_recurrent_bytes(), peer_recurrent_bytes());
-            const std::size_t fit     = per_gpu && options.sequences
-                                            ? kMostPerGpu / (per_gpu * options.sequences)
-                                            : drafts;
-            trail_rows = std::max<std::size_t>(1, std::min(drafts, fit));
-            replays    = trail_rows < drafts;
+            const std::size_t fit     = per_gpu ? (kSharedBudget / per_gpu) : drafts;
+            shared_trail_rows         = std::min<std::size_t>({drafts, fit, std::size_t(15)});
+            if (shared_trail_rows) {
+                shared_trail = DeviceBuffer(shared_trail_rows * rank0_recurrent_bytes());
+            }
+            trail_rows = 1; // 1-row fallback replay checkpoint per sequence
+            replays    = shared_trail_rows < drafts;
         }
         image_floors.assign(options.sequences);
         if (options.kv_page_budget_bytes) {
@@ -857,6 +864,9 @@ struct Core {
                             CUDA_CHECK(cudaMemsetAsync(ps.recurrence.p, 0, prb, peer.dense_stream));
                         }
                         peer.branch = DeviceBuffer(prb);
+                        if (shared_trail_rows) {
+                            peer.shared_trail = DeviceBuffer(shared_trail_rows * prb);
+                        }
                     }
                 }
             }
@@ -975,6 +985,7 @@ struct Core {
                 peer.sym_tokens       = {};
                 peer.sym_conn_buf     = {};
                 peer.moe_z_out        = {};
+                peer.shared_trail     = {};
                 if (peer.moe_stream) {
                     (void)ninfer::wait_for_stream(peer.moe_stream);
                     (void)cudaStreamDestroy(peer.moe_stream);
@@ -1208,7 +1219,7 @@ struct Core {
                            sizeof(B) +
                        kernels::span_workspace_bytes<HalfG>(int(n)) +
                        kernels::product_space * sizeof(float) +
-                       (model.delta_tp ? peer_recurrent_bytes() * (options.sequences * (trail_rows + 3) + 1) : 0) +
+                       (model.delta_tp ? peer_recurrent_bytes() * (options.sequences * (trail_rows + 3) + shared_trail_rows + 1) : 0) +
                        std::size_t(std::max(model.coded_values, std::int64_t(kHeadRows) * hidden)) *
                            sizeof(B))
                     : 0;
@@ -1992,7 +2003,8 @@ struct Core {
                             pb.state[idx] = pstate;
                             pb.conv[idx]  = reinterpret_cast<B*>(pstate + kernels::state_values<HalfG>);
                             if (part.trail.p) {
-                                pb.trail[idx] = {static_cast<std::byte*>(ps.trail.p) +
+                                pb.trail[idx] = {static_cast<std::byte*>(peer.shared_trail.p) +
+                                                     part.sequence->trail_offset * ps.recurrence.bytes +
                                                      l.state * half_state_stride,
                                                  ps.recurrence.bytes};
                             }
@@ -2007,7 +2019,8 @@ struct Core {
                             auto* pconv = reinterpret_cast<B*>(pstate + kernels::state_values<HalfG>);
                             kernels::Trail pkept;
                             if (part.trail.p) {
-                                pkept = {static_cast<std::byte*>(ps.trail.p) +
+                                pkept = {static_cast<std::byte*>(peer.shared_trail.p) +
+                                             part.sequence->trail_offset * ps.recurrence.bytes +
                                              l.state * half_state_stride,
                                          ps.recurrence.bytes};
                             }
@@ -3340,10 +3353,6 @@ struct Core {
         }
     }
 
-    bool needs_replay(std::uint32_t width) const noexcept {
-        return width > trail_rows + 1;
-    }
-
     bool graphs_valid() const noexcept {
         if (!graphs_resident) { return true; }
         if (delivery && !delivery->fully_resident()) { return false; }
@@ -3353,11 +3362,15 @@ struct Core {
         return true;
     }
 
-    // The trail a verification of `slot` writes (empty only when width exceeds trail_rows + 1).
+    // The trail slice a verification of `slot` writes inside shared_trail.
     kernels::Trail trail(std::uint32_t slot, std::uint32_t width) {
         auto& s = sequences.at(slot);
-        if (needs_replay(width) || !trail_rows) { return {}; }
-        return {static_cast<std::byte*>(s.trail.p), s.recurrence.bytes};
+        if (s.round_replays || width <= 1 || !shared_trail.p ||
+            s.trail_offset + (width - 1) > shared_trail_rows) {
+            return {};
+        }
+        return {static_cast<std::byte*>(shared_trail.p) + s.trail_offset * s.recurrence.bytes,
+                s.recurrence.bytes};
     }
 
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
@@ -3405,7 +3418,7 @@ struct Core {
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         const int n = int(input.size());
         if (slot == 0 && graphs_valid() && !first && rows == input.size() &&
-            input.size() <= graphs.size() && (n == 1 || verifies) &&
+            input.size() <= graphs.size() && (n == 1 || (verifies && !seq.round_replays && seq.trail_offset == 0)) &&
             seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
         } else {
@@ -3743,6 +3756,8 @@ void Executor::warm_up() {
                 return out;
             };
             auto& seq                = p.sequences.front();
+            seq.trail_offset         = 0;
+            seq.round_replays        = false;
             const int limit          = int(options().max_context);
             const auto drafts        = std::max(options().lookup_tokens, options().mtp_tokens);
             const std::uint32_t most = std::min(drafts + 1, Run::kGraphTokens);
@@ -3946,17 +3961,28 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
 
 void Executor::verify(Indices slots, Tokens input, Indices widths) {
     (*impl_)([&](auto& p) {
-        std::uint32_t first = 0;
+        std::uint32_t first      = 0;
+        std::size_t trail_cursor = 0;
         for (std::size_t i = 0; i < slots.size(); ++i) {
             auto& s         = p.sequences.at(slots[i]);
             const auto part = input.subspan(first, widths[i]);
             s.proposed.assign(part.begin(), part.end());
-            if (p.needs_replay(widths[i])) {
+            const std::size_t need = widths[i] > 1 ? std::size_t(widths[i] - 1) : 0;
+            if (need && trail_cursor + need <= p.shared_trail_rows) {
+                s.trail_offset  = trail_cursor;
+                trail_cursor   += need;
+                s.round_replays = false;
+            } else if (need) {
+                s.trail_offset  = 0;
+                s.round_replays = true;
                 p.copy(s.recurrence, s.trail, s.recurrence.bytes);
                 if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
                     auto& ps = p.peers[1].seqs[slots[i]];
                     p.peer_copy(ps.recurrence, ps.trail, ps.recurrence.bytes);
                 }
+            } else {
+                s.trail_offset  = 0;
+                s.round_replays = false;
             }
             first += widths[i];
         }
@@ -3975,7 +4001,7 @@ void Executor::commit(Indices slots, Indices kept) {
             const auto at       = std::exchange(s.hold_wanted, std::nullopt);
             const bool inside   = at && *at > base && *at <= end;
             const bool midround = inside && *at < end;
-            if (p.needs_replay(width) && (kept[i] < width || midround)) {
+            if (s.round_replays && (kept[i] < width || midround)) {
                 // The trail keeps the state before the round: the kept tokens run again, in two
                 // parts around a hold among them.
                 s.position = base;
@@ -3995,11 +4021,12 @@ void Executor::commit(Indices slots, Indices kept) {
                 }
             } else {
                 if (midround) {
-                    p.copy(s.trail, s.held, s.held.bytes, (*at - base - 1) * s.recurrence.bytes);
+                    p.copy(p.shared_trail, s.held, s.held.bytes,
+                           (s.trail_offset + (*at - base - 1)) * s.recurrence.bytes);
                     if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
                         auto& ps = p.peers[1].seqs[slots[i]];
-                        p.peer_copy(ps.trail, ps.held, ps.held.bytes,
-                                    (*at - base - 1) * ps.recurrence.bytes);
+                        p.peer_copy(p.peers[1].shared_trail, ps.held, ps.held.bytes,
+                                    (s.trail_offset + (*at - base - 1)) * ps.recurrence.bytes);
                     }
                     // The edge store's rows before the hold are those it has now.
                     if (p.sealed_kv) { p.copy(s.edges, s.held_edges); }
@@ -4008,12 +4035,12 @@ void Executor::commit(Indices slots, Indices kept) {
                 if (kept[i] < width) {
                     if (!kept[i]) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
                     s.position = end;
-                    p.copy(s.trail, s.recurrence, s.recurrence.bytes,
-                           (kept[i] - 1) * s.recurrence.bytes);
+                    p.copy(p.shared_trail, s.recurrence, s.recurrence.bytes,
+                           (s.trail_offset + (kept[i] - 1)) * s.recurrence.bytes);
                     if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
                         auto& ps = p.peers[1].seqs[slots[i]];
-                        p.peer_copy(ps.trail, ps.recurrence, ps.recurrence.bytes,
-                                    (kept[i] - 1) * ps.recurrence.bytes);
+                        p.peer_copy(p.peers[1].shared_trail, ps.recurrence, ps.recurrence.bytes,
+                                    (s.trail_offset + (kept[i] - 1)) * ps.recurrence.bytes);
                     }
                 }
             }
