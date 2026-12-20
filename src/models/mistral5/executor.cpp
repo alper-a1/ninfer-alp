@@ -195,9 +195,14 @@ struct Core {
         DeviceBuffer recurrence, checkpoint, trail, held;
     };
     struct Peer {
-        cudaStream_t stream       = nullptr;
-        cudaStream_t dense_stream = nullptr;
-        cudaEvent_t dense_sync_ev = nullptr;
+        cudaStream_t stream            = nullptr;
+        cudaStream_t dense_stream      = nullptr;
+        cudaStream_t p2p_dma_up_stream = nullptr;
+        cudaEvent_t dense_sync_ev      = nullptr;
+        cudaEvent_t p2p_y1_ready_ev    = nullptr;
+        cudaEvent_t p2p_y1_dma_ev      = nullptr;
+        cudaEvent_t p2p_z1_ready_ev    = nullptr;
+        cudaEvent_t p2p_z1_dma_ev      = nullptr;
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, moe_products, workspace; // its pairs' IDs, up products, raw products, grouping
         DeviceBuffer dense_tmp, dense_words, dense_products32, branch;
@@ -215,8 +220,12 @@ struct Core {
     DeviceBuffer p2p_r0_recv, p2p_r0_flag, p2p_r0_done;
     bool dense_p2p            = false;
     cudaEvent_t rank0_sync_ev = nullptr;
-    cudaEvent_t p2p_dma_ev0   = nullptr; // eager prefill DMA Rank 0 -> Rank 1
-    cudaEvent_t p2p_dma_ev1   = nullptr; // eager prefill DMA Rank 1 -> Rank 0
+    cudaStream_t p2p_dma_down_stream = nullptr; // copy-engine prefill DMA Rank 0 -> Rank 1
+    cudaEvent_t p2p_dma_ev0          = nullptr; // eager prefill DMA Rank 0 -> Rank 1
+    cudaEvent_t p2p_dma_ev1          = nullptr; // eager prefill DMA Rank 1 -> Rank 0
+    cudaEvent_t p2p_x_ready_ev       = nullptr; // Rank 0 compute -> DMA down
+    cudaEvent_t p2p_x_dma_ev         = nullptr; // DMA down x -> Rank 1 FFN
+    cudaEvent_t p2p_rest_dma_ev      = nullptr; // DMA down down+ids+wt -> Rank 1 MoE
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
     std::size_t slot = 0;     // the exchange's, of the call that runs
@@ -696,7 +705,11 @@ struct Core {
                     CUDA_CHECK(cudaEventCreateWithFlags(&rank0_sync_ev, cudaEventDisableTiming));
                 }
                 if (dense_p2p) {
+                    CUDA_CHECK(cudaStreamCreateWithFlags(&p2p_dma_down_stream, cudaStreamNonBlocking));
                     CUDA_CHECK(cudaEventCreateWithFlags(&p2p_dma_ev0, cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&p2p_x_ready_ev, cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&p2p_x_dma_ev, cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&p2p_rest_dma_ev, cudaEventDisableTiming));
                 }
             }
             for (std::size_t r = 1; r < peers.size(); ++r) {
@@ -717,7 +730,12 @@ struct Core {
                         peer.p2p_done = DeviceBuffer(256);
                         CUDA_CHECK(cudaMemsetAsync(peer.p2p_flag.p, 0, 256, peer.stream));
                         CUDA_CHECK(cudaMemsetAsync(peer.p2p_done.p, 0, 256, peer.stream));
+                        CUDA_CHECK(cudaStreamCreateWithFlags(&peer.p2p_dma_up_stream, cudaStreamNonBlocking));
                         CUDA_CHECK(cudaEventCreateWithFlags(&p2p_dma_ev1, cudaEventDisableTiming));
+                        CUDA_CHECK(cudaEventCreateWithFlags(&peer.p2p_y1_ready_ev, cudaEventDisableTiming));
+                        CUDA_CHECK(cudaEventCreateWithFlags(&peer.p2p_y1_dma_ev, cudaEventDisableTiming));
+                        CUDA_CHECK(cudaEventCreateWithFlags(&peer.p2p_z1_ready_ev, cudaEventDisableTiming));
+                        CUDA_CHECK(cudaEventCreateWithFlags(&peer.p2p_z1_dma_ev, cudaEventDisableTiming));
                         peer.dense_stream = peer.stream;
                     } else {
                         CUDA_CHECK(
@@ -879,6 +897,14 @@ struct Core {
                 peer.dense_products32 = {};
                 peer.dense_blas.reset();
                 if (peer.dense_sync_ev) { (void)cudaEventDestroy(peer.dense_sync_ev); }
+                if (peer.p2p_dma_up_stream) {
+                    (void)ninfer::wait_for_stream(peer.p2p_dma_up_stream);
+                    (void)cudaStreamDestroy(peer.p2p_dma_up_stream);
+                }
+                if (peer.p2p_y1_ready_ev) { (void)cudaEventDestroy(peer.p2p_y1_ready_ev); }
+                if (peer.p2p_y1_dma_ev) { (void)cudaEventDestroy(peer.p2p_y1_dma_ev); }
+                if (peer.p2p_z1_ready_ev) { (void)cudaEventDestroy(peer.p2p_z1_ready_ev); }
+                if (peer.p2p_z1_dma_ev) { (void)cudaEventDestroy(peer.p2p_z1_dma_ev); }
                 if (p2p_dma_ev1 && r == 1) { (void)cudaEventDestroy(p2p_dma_ev1); p2p_dma_ev1 = nullptr; }
                 if (peer.dense_stream != peer.stream) { (void)cudaStreamDestroy(peer.dense_stream); }
             }
@@ -890,6 +916,13 @@ struct Core {
             (void)cudaStreamDestroy(peer.stream);
         }
         if (rank0_sync_ev) { (void)cudaEventDestroy(rank0_sync_ev); }
+        if (p2p_dma_down_stream) {
+            (void)ninfer::wait_for_stream(p2p_dma_down_stream);
+            (void)cudaStreamDestroy(p2p_dma_down_stream);
+        }
+        if (p2p_x_ready_ev) { (void)cudaEventDestroy(p2p_x_ready_ev); }
+        if (p2p_x_dma_ev) { (void)cudaEventDestroy(p2p_x_dma_ev); }
+        if (p2p_rest_dma_ev) { (void)cudaEventDestroy(p2p_rest_dma_ev); }
         if (p2p_dma_ev0) { (void)cudaEventDestroy(p2p_dma_ev0); }
         dense_exchange.reset();
         exchange.reset();
@@ -1471,9 +1504,11 @@ struct Core {
 
     void p2p_send_down(const void* src, std::size_t bytes, bool eager_dma) {
         if (eager_dma) {
+            CUDA_CHECK(cudaEventRecord(p2p_x_ready_ev, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(p2p_dma_down_stream, p2p_x_ready_ev, 0));
             CUDA_CHECK(cudaMemcpyPeerAsync(peers[1].p2p_in.p, device.rank(1).device, src,
-                                           device.rank(0).device, bytes, stream));
-            CUDA_CHECK(cudaEventRecord(p2p_dma_ev0, stream));
+                                           device.rank(0).device, bytes, p2p_dma_down_stream));
+            CUDA_CHECK(cudaEventRecord(p2p_dma_ev0, p2p_dma_down_stream));
             return;
         }
         kernels::p2p_push(peers[1].p2p_in.p, src, bytes, static_cast<unsigned*>(p2p_r0_done.p),
@@ -2231,14 +2266,16 @@ struct Core {
         const auto* ids            = static_cast<const int*>(indices.p);
 
         if (eager_dma) {
-            auto* pk = static_cast<std::byte*>(pack.p);
-            CUDA_CHECK(cudaMemcpyAsync(pk, x, x_b, cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(pk + x_b, down, down_b, cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(
-                cudaMemcpyAsync(pk + x_b + down_b, ids, ids_raw, cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(pk + x_b + down_b + ids_b, share, wt_raw,
-                                       cudaMemcpyDeviceToDevice, stream));
-            p2p_send_down(pack.p, in_b, true);
+            auto* pin = static_cast<std::byte*>(peers[1].p2p_in.p);
+            const int d0 = device.rank(0).device, d1 = device.rank(1).device;
+            CUDA_CHECK(cudaEventRecord(p2p_x_ready_ev, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(p2p_dma_down_stream, p2p_x_ready_ev, 0));
+            CUDA_CHECK(cudaMemcpyPeerAsync(pin, d1, x, d0, x_b, p2p_dma_down_stream));
+            CUDA_CHECK(cudaEventRecord(p2p_x_dma_ev, p2p_dma_down_stream));
+            CUDA_CHECK(cudaMemcpyPeerAsync(pin + x_b, d1, down, d0, down_b, p2p_dma_down_stream));
+            CUDA_CHECK(cudaMemcpyPeerAsync(pin + x_b + down_b, d1, ids, d0, ids_raw, p2p_dma_down_stream));
+            CUDA_CHECK(cudaMemcpyPeerAsync(pin + x_b + down_b + ids_b, d1, share, d0, wt_raw, p2p_dma_down_stream));
+            CUDA_CHECK(cudaEventRecord(p2p_rest_dma_ev, p2p_dma_down_stream));
         } else {
             Peer& peer = peers[1];
             kernels::p2p_push_fused_down(peer.p2p_in.p, x, x_b, down, down_b, ids, ids_b, share,
@@ -2249,7 +2286,6 @@ struct Core {
         {
             RankBinding bind(device, 1);
             Peer& peer = peers[1];
-            p2p_wait_down(peer, eager_dma);
             auto* pin        = static_cast<std::byte*>(peer.p2p_in.p);
             auto* pout       = static_cast<std::byte*>(peer.p2p_out.p);
             const B* px      = reinterpret_cast<const B*>(pin);
@@ -2258,17 +2294,30 @@ struct Core {
             const float* pwt = reinterpret_cast<const float*>(pin + x_b + down_b + ids_b);
             auto* mine               = static_cast<int*>(peer.local.p);
             const auto [first, last] = ranges[1];
+            if (eager_dma) {
+                CUDA_CHECK(cudaStreamWaitEvent(peer.dense_stream, p2p_x_dma_ev, 0));
+            } else {
+                p2p_wait_down(peer, false);
+            }
+            B* ptmp = static_cast<B*>(peer.dense_tmp.p);
+            peer_linear(peer, l.up_peer, px, ptmp, half, hidden, n);
+            kernels::activate(ptmp, n * half, peer.dense_stream);
+            peer_linear(peer, l.down_peer, ptmp, pout, hidden, half, n, use_fp32);
+            if (eager_dma) {
+                // Overlap Rank 1 y1 (24 MiB) copy-engine DMA up with Rank 1 MoE compute
+                CUDA_CHECK(cudaEventRecord(peer.p2p_y1_ready_ev, peer.dense_stream));
+                CUDA_CHECK(cudaStreamWaitEvent(peer.p2p_dma_up_stream, peer.p2p_y1_ready_ev, 0));
+                CUDA_CHECK(cudaMemcpyPeerAsync(p2p_r0_recv.p, device.rank(0).device, pout,
+                                               device.rank(1).device, y_b, peer.p2p_dma_up_stream));
+                CUDA_CHECK(cudaEventRecord(peer.p2p_y1_dma_ev, peer.p2p_dma_up_stream));
+                CUDA_CHECK(cudaStreamWaitEvent(peer.stream, p2p_rest_dma_ev, 0));
+            }
             ops::gguf::moe_local_experts(pids, int(pairs), int(first), int(last), mine,
                                          peer.stream);
             ExpertDelivery::Call pc{};
             if (peer.delivery) {
                 pc = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
             }
-            B* ptmp = static_cast<B*>(peer.dense_tmp.p);
-            peer_linear(peer, l.up_peer, px, ptmp, half, hidden, n);
-            kernels::activate(ptmp, n * half, peer.dense_stream);
-            peer_linear(peer, l.down_peer, ptmp, pout, hidden, half, n, use_fp32);
-
             auto* raw_prod = static_cast<B*>(peer.moe_products.p);
             if (!peer.delivery) {
                 Layer piece = l;
@@ -2284,7 +2333,16 @@ struct Core {
             }
             kernels::combine_local<G>(raw_prod, pwt, mine, pout + y_b, use_fp32, n, routes,
                                       peer.stream);
-            p2p_send_up(peer, out_b, eager_dma);
+            if (eager_dma) {
+                CUDA_CHECK(cudaEventRecord(peer.p2p_z1_ready_ev, peer.stream));
+                CUDA_CHECK(cudaStreamWaitEvent(peer.p2p_dma_up_stream, peer.p2p_z1_ready_ev, 0));
+                CUDA_CHECK(cudaMemcpyPeerAsync(static_cast<std::byte*>(p2p_r0_recv.p) + y_b,
+                                               device.rank(0).device, pout + y_b,
+                                               device.rank(1).device, z_b, peer.p2p_dma_up_stream));
+                CUDA_CHECK(cudaEventRecord(peer.p2p_z1_dma_ev, peer.p2p_dma_up_stream));
+            } else {
+                p2p_send_up(peer, out_b, false);
+            }
         }
 
         // Rank 0 FFN + Rank 0 local routed experts in parallel with Rank 1
@@ -2307,7 +2365,7 @@ struct Core {
 
         if (use_fp32) {
             if (eager_dma) {
-                p2p_wait_up(true);
+                CUDA_CHECK(cudaStreamWaitEvent(stream, peers[1].p2p_y1_dma_ev, 0));
                 kernels::add_fp32_to_bf16(y, y0, static_cast<const float*>(p2p_r0_recv.p),
                                           std::int64_t(n) * hidden, stream);
             } else {
@@ -2317,7 +2375,7 @@ struct Core {
             }
         } else {
             if (eager_dma) {
-                p2p_wait_up(true);
+                CUDA_CHECK(cudaStreamWaitEvent(stream, peers[1].p2p_y1_dma_ev, 0));
                 kernels::add_bf16(y, static_cast<const B*>(p2p_r0_recv.p),
                                   std::int64_t(n) * hidden, stream);
             } else {
@@ -2325,6 +2383,9 @@ struct Core {
                                            static_cast<const B*>(p2p_r0_recv.p),
                                            std::int64_t(n) * hidden, stream);
             }
+        }
+        if (eager_dma) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, peers[1].p2p_z1_dma_ev, 0));
         }
         const void* z1 = static_cast<const std::byte*>(p2p_r0_recv.p) + y_b;
         kernels::combine_add_norm<G>(l, products0, share, static_cast<const int*>(local.p), z1,
