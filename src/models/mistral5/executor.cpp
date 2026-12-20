@@ -203,6 +203,7 @@ struct Core {
         cudaStream_t moe_stream        = nullptr;
         cudaEvent_t dense_sync_ev      = nullptr;
         cudaEvent_t moe_sync_ev        = nullptr;
+        cudaEvent_t moe_start_ev       = nullptr;
         cudaEvent_t p2p_y1_ready_ev    = nullptr;
         cudaEvent_t p2p_y1_dma_ev      = nullptr;
         cudaEvent_t p2p_z1_ready_ev    = nullptr;
@@ -247,6 +248,7 @@ struct Core {
     // and each of its draft steps.
     static constexpr std::uint32_t kGraphTokens = 16;
     std::vector<DecodeGraphExecutable> graphs, draft_graphs;
+    std::unordered_map<std::uint64_t, DecodeGraphExecutable> together_graphs, draft_batch_graphs;
     bool graphs_resident = false;
     // Reads a narrow call's weights into the L2 cache beside the kernels before those that take
     // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
@@ -787,6 +789,7 @@ struct Core {
                             peer.moe_z_out   = DeviceBuffer(max_t * latent * sizeof(float));
                             CUDA_CHECK(cudaStreamCreateWithFlags(&peer.moe_stream, cudaStreamNonBlocking));
                             CUDA_CHECK(cudaEventCreateWithFlags(&peer.moe_sync_ev, cudaEventDisableTiming));
+                            CUDA_CHECK(cudaEventCreateWithFlags(&peer.moe_start_ev, cudaEventDisableTiming));
                             // Mirror tiny Connection vectors (~500 KiB total) to Rank 1
                             const std::size_t vec3_b = 16; // 3 BF16 rounded to 16 B
                             const std::size_t norm_b = std::size_t(hidden) * sizeof(B);
@@ -991,6 +994,7 @@ struct Core {
                     (void)cudaStreamDestroy(peer.moe_stream);
                 }
                 if (peer.moe_sync_ev) { (void)cudaEventDestroy(peer.moe_sync_ev); }
+                if (peer.moe_start_ev) { (void)cudaEventDestroy(peer.moe_start_ev); }
                 peer.dense_tmp        = {};
                 peer.dense_words      = {};
                 peer.dense_products32 = {};
@@ -2656,6 +2660,10 @@ struct Core {
         {
             RankBinding bind(device, 1);
             Peer& peer = peers[1];
+            if (peer.moe_start_ev) {
+                CUDA_CHECK(cudaEventRecord(peer.moe_start_ev, peer.dense_stream));
+                CUDA_CHECK(cudaStreamWaitEvent(peer.moe_stream, peer.moe_start_ev, 0));
+            }
             kernels::p2p_wait(static_cast<unsigned*>(peer.p2p_flag.p), peer.moe_stream);
             auto* pin        = static_cast<std::byte*>(peer.p2p_in.p);
             const B* pd      = reinterpret_cast<const B*>(pin);
@@ -3026,7 +3034,33 @@ struct Core {
             cudaMemcpyAsync(ids, anchors.data(), sizeof(int) * b, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), sizeof(int) * at.size(),
                                    cudaMemcpyHostToDevice, stream));
+        const bool can_graph = options.cuda_graphs && graphs_valid() && b >= 2 && b <= 4;
+        std::uint64_t base_key = std::uint64_t(b) << 24;
+        if (can_graph) {
+            for (int i = 0; i < b; ++i) {
+                base_key |= std::uint64_t(slots[i] & 0xFu) << (i * 4);
+            }
+        }
         for (int j = 0; j < steps; ++j) {
+            if (can_graph) {
+                const std::uint64_t gkey = base_key | (std::uint64_t(j & 0xFFu) << 16);
+                auto it = draft_batch_graphs.find(gkey);
+                if (it == draft_batch_graphs.end() && draft_batch_graphs.size() < 32) {
+                    CUDA_CHECK(ninfer::wait_for_stream(stream));
+                    DecodeGraphDefinition def;
+                    def.capture(stream, [&] {
+                        draft_step_batch(Parts(parts).first(b), b, j, int(options.max_context));
+                    });
+                    DecodeGraphExecutable exec;
+                    exec.instantiate(def);
+                    exec.upload(stream);
+                    it = draft_batch_graphs.emplace(gkey, std::move(exec)).first;
+                }
+                if (it != draft_batch_graphs.end()) {
+                    it->second.launch(stream);
+                    continue;
+                }
+            }
             int limit = 0;
             for (int i = 0; i < b; ++i) { limit = std::max(limit, at[std::size_t(j) * b + i] + 1); }
             draft_step_batch(Parts(parts).first(b), b, j, limit);
@@ -3482,7 +3516,43 @@ struct Core {
             }
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
-            run(Parts(parts).first(count), n, limit, n, int(row));
+            bool any_replay = false;
+            for (int j = 0; j < count; ++j) {
+                if (parts[j].sequence->round_replays) { any_replay = true; }
+            }
+            const bool can_graph = options.cuda_graphs && graphs_valid() && row == 0 &&
+                                   count >= 2 && count <= 4 && n <= kernels::projection_tokens &&
+                                   !any_replay;
+            if (can_graph) {
+                std::uint64_t gkey = (std::uint64_t(count) << 56) |
+                                     (std::uint64_t(verifies ? 1 : 0) << 55);
+                for (int j = 0; j < count; ++j) {
+                    const std::uint64_t sidx =
+                        std::uint64_t(parts[j].sequence - sequences.data()) & 0x7ULL;
+                    const std::uint64_t w    = std::uint64_t(parts[j].n) & 0x1FULL;
+                    const std::uint64_t toff = std::uint64_t(parts[j].sequence->trail_offset) & 0x1FULL;
+                    gkey |= ((sidx << 10) | (w << 5) | toff) << (j * 13);
+                }
+                auto it = together_graphs.find(gkey);
+                if (it == together_graphs.end() && together_graphs.size() < 48) {
+                    CUDA_CHECK(ninfer::wait_for_stream(stream));
+                    DecodeGraphDefinition def;
+                    def.capture(stream, [&] {
+                        run(Parts(parts).first(count), n, int(options.max_context), n, 0);
+                    });
+                    DecodeGraphExecutable exec;
+                    exec.instantiate(def);
+                    exec.upload(stream);
+                    it = together_graphs.emplace(gkey, std::move(exec)).first;
+                }
+                if (it != together_graphs.end()) {
+                    it->second.launch(stream);
+                } else {
+                    run(Parts(parts).first(count), n, limit, n, int(row));
+                }
+            } else {
+                run(Parts(parts).first(count), n, limit, n, int(row));
+            }
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
             }
