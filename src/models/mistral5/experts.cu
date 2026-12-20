@@ -726,11 +726,8 @@ std::size_t round256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 template <class G>
 std::size_t volta_bytes(int pairs) {
     constexpr int latent = G::latent, width = G::width;
-    const auto plane = [&](int k) {
-        return round256(ops::gguf::moe_matrix_activation_bytes(k, pairs));
-    };
-    return std::max(plane(latent) + std::size_t(pairs) * width * sizeof(float),
-                    plane(width) + std::size_t(pairs) * latent * sizeof(float));
+    return std::max(round256(ops::gguf::moe_matrix_activation_bytes(latent, pairs)),
+                    round256(ops::gguf::moe_matrix_activation_bytes(width, pairs)));
 }
 
 // The routed experts on Volta's FP16 tensor cores through the GGUF MoE matrix kernel
@@ -748,19 +745,11 @@ void volta_experts(const void* const* table, int count, const ops::gguf::MoeRout
         const auto plan = ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, k, false);
         ops::gguf::quantize_moe_matrix_activation(plan, x, r, pairs, Up ? routes : 1, space,
                                                   stream);
-        auto* sums = reinterpret_cast<float*>(
-            space + round256(ops::gguf::moe_matrix_activation_bytes(k, pairs)));
         const ops::gguf::MoeTable bank{.experts   = experts,
                                        .row_bytes = std::int64_t(k / 32 * kBlock),
                                        .rows      = rows,
                                        .k         = k};
-        ops::gguf::moe_matrix_product(ops::gguf::GgmlType::MXFP4, bank, r, slots, pairs, false,
-                                      space, sums, stream);
-        const std::int64_t quads = std::int64_t(pairs) * rows / 4;
-        const int blocks         = int(std::min<std::int64_t>((quads + 255) / 256, 8192));
-        volta_round_kernel<Up><<<blocks, 256, 0, stream>>>(reinterpret_cast<const float4*>(sums),
-                                                           reinterpret_cast<uint2*>(out), quads);
-        CUDA_CHECK(cudaGetLastError());
+        ops::gguf::moe_matrix_product_mxfp4_bf16(bank, r, slots, pairs, space, out, Up, stream);
     };
     product.template operator()<true>(table, width, latent, input, intermediate);
     product.template operator()<false>(table + 3 * count, latent, width, intermediate, products);

@@ -32,6 +32,11 @@ template <ggml_type type>
 void moe_matrix_sm70_launch(const void* const* experts, std::int64_t row_bytes, int rows, int k,
                             int k_padded, const MoeRouting& routing, int max_active, int pairs,
                             const void* activation, float* out, cudaStream_t stream);
+template <ggml_type type>
+void moe_matrix_sm70_bf16_launch(const void* const* experts, std::int64_t row_bytes, int rows,
+                                 int k, int k_padded, const MoeRouting& routing, int max_active,
+                                 int pairs, const void* activation, __nv_bfloat16* out, bool relu2,
+                                 cudaStream_t stream);
 
 // Where and how the vector kernel (ggml_bridge_vec.cuh) writes its rows.
 struct VecStore {

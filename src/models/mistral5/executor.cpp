@@ -2511,15 +2511,11 @@ struct Core {
                                        stream));
             routes();
         }
-        if (!forked && dense_p2p && !ranges.empty() && peers.size() == 2 && !call.cpu) {
-            ffn_and_routed_p2p(l, x, y, down, routed, tmp, 1);
+        feed_forward(l, x, y, tmp, 1);
+        if (forked) {
+            join_experts();
         } else {
-            feed_forward(l, x, y, tmp, 1);
-            if (forked) {
-                join_experts();
-            } else {
-                routed_experts(l, down, x, routed, tmp, 1);
-            }
+            routed_experts(l, down, x, routed, tmp, 1);
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, 1, stream);
         draft_head_linear(state, static_cast<B*>(logits.p), 1);
@@ -2615,15 +2611,11 @@ struct Core {
                                        cudaMemcpyDeviceToDevice, stream));
             routes();
         }
-        if (!forked && dense_p2p && !ranges.empty() && peers.size() == 2 && !call.cpu) {
-            ffn_and_routed_p2p(l, x, y, down, routed, tmp, n);
+        feed_forward(l, x, y, tmp, n);
+        if (forked) {
+            join_experts();
         } else {
-            feed_forward(l, x, y, tmp, n);
-            if (forked) {
-                join_experts();
-            } else {
-                routed_experts(l, down, x, routed, tmp, n);
-            }
+            routed_experts(l, down, x, routed, tmp, n);
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, n, stream);
         draft_head_linear(state, static_cast<B*>(logits.p), n);
@@ -2770,8 +2762,8 @@ struct Core {
                 if (l.bank >= 0) { connect(residual, {ffn_input}, n); }
             }
             if (l.kind == '-' || l.bank >= 0) {
-                if (l.bank >= 0 && !forked && dense_p2p && !ranges.empty() && peers.size() == 2 &&
-                    !call.cpu) {
+                if (l.bank >= 0 && n > kernels::projection_tokens && !forked && dense_p2p &&
+                    !ranges.empty() && peers.size() == 2 && !call.cpu) {
                     ffn_and_routed_p2p(l, x, y, down, routed, tmp, n);
                 } else {
                     feed_forward(l, x, y, tmp, n);

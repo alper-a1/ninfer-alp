@@ -1898,6 +1898,19 @@ bool moe_vector_call_pays(GgmlType gate_up, GgmlType down, int hidden, int width
 }
 
 
+void moe_matrix_product_mxfp4_bf16(const MoeTable& table, const MoeRouting& routing, int max_active,
+                                   int pairs, const void* activation, __nv_bfloat16* out,
+                                   bool relu2, cudaStream_t stream) {
+    if (table.experts == nullptr || routing.bounds == nullptr || routing.tiles == nullptr ||
+        activation == nullptr || out == nullptr) {
+        throw std::invalid_argument("gguf moe matrix product mxfp4 bf16: invalid args");
+    }
+    const int k_padded = moe_padded_k(table.k);
+    detail::moe_matrix_sm70_bf16_launch<GGML_TYPE_MXFP4>(
+        table.experts, table.row_bytes, table.rows, table.k, k_padded, routing, max_active, pairs,
+        activation, out, relu2, stream);
+}
+
 void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& routing,
                         int max_active, int pairs, bool tail, const void* activation, float* out,
                         cudaStream_t stream) {

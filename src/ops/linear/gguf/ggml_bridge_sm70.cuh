@@ -53,15 +53,29 @@ __device__ __forceinline__ unsigned half2_word(float lo, float hi) {
     return *reinterpret_cast<const unsigned*>(&pair);
 }
 
+// Direct bitwise E2M1 -> FP16 pairs (exact in FP16 with zero low byte), avoiding FP32 round-trip.
+__device__ __forceinline__ void mxfp4_codes_f16(unsigned codes, int shift, unsigned& a,
+                                                unsigned& b) {
+    codes >>= shift;
+    unsigned pick = codes & 0x07070707u;
+    pick          = __byte_perm(pick | (pick >> 4), 0, 0x4420) & 0x7777u;
+    const unsigned high =
+        __byte_perm(0x3E3C3800u, 0x46444240u, pick) | ((codes & 0x08080808u) << 4);
+    a = __byte_perm(high, 0, 0x1404);
+    b = __byte_perm(high, 0, 0x3424);
+}
+
+enum class OutMode { F32, Bf16, Bf16Relu2 };
+
 // Device code exists only in the sm_70 image; other architectures carry an empty body.
-template <ggml_type type, int J>
+template <ggml_type type, int J, OutMode Mode = OutMode::F32>
 __launch_bounds__(32 * kWarps) __global__
     void moe_matrix_kernel(const void* const* __restrict__ experts, std::int64_t row_bytes,
                            int rows, int k, int k_padded, const __half* __restrict__ plane,
                            const float* __restrict__ factors, const std::int32_t* __restrict__ sorted,
                            const std::int32_t* __restrict__ bounds,
                            const std::int32_t* __restrict__ tiles,
-                           const std::int32_t* __restrict__ tile_count, float* __restrict__ out) {
+                           const std::int32_t* __restrict__ tile_count, void* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     using D                 = vec::Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -115,16 +129,42 @@ __launch_bounds__(32 * kWarps) __global__
         if (!active) { continue; }
         const int end = min(slices, (step + 1) * kSlices);
         for (int s = step * kSlices; s < end; ++s) {
-            vec::Slice d;
-            D::decode(weight + std::int64_t(s / kPerBlock) * D::kBlockBytes, s % kPerBlock, table,
-                      d);
             unsigned a[8][2];
+            if constexpr (type == GGML_TYPE_MXFP4) {
+                const std::uint8_t* blk = weight + std::int64_t(s) * 17;
+                const __half2 sc        = __float2half2_rn(ggml_cuda_e8m0_to_fp32(blk[0]));
+                const auto at           = reinterpret_cast<std::uintptr_t>(blk + 1);
+                const auto* w           = reinterpret_cast<const std::uint32_t*>(at & ~std::uintptr_t(3));
+                const unsigned skew     = unsigned(at & 3) * 8;
+                std::uint32_t word[5];
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                a[e][0] = half2_word(vec::slice_value<type>(d, e, 0),
-                                     vec::slice_value<type>(d, e, 1));
-                a[e][1] = half2_word(vec::slice_value<type>(d, e, 2),
-                                     vec::slice_value<type>(d, e, 3));
+                for (int i = 0; i < 5; ++i) { word[i] = w[i]; }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned cw = __funnelshift_r(word[j], word[j + 1], skew);
+                    unsigned lo0, lo1, hi0, hi1;
+                    mxfp4_codes_f16(cw, 0, lo0, lo1);
+                    mxfp4_codes_f16(cw, 4, hi0, hi1);
+                    const __half2 p0 = __hmul2(*reinterpret_cast<const __half2*>(&lo0), sc);
+                    const __half2 p1 = __hmul2(*reinterpret_cast<const __half2*>(&lo1), sc);
+                    const __half2 q0 = __hmul2(*reinterpret_cast<const __half2*>(&hi0), sc);
+                    const __half2 q1 = __hmul2(*reinterpret_cast<const __half2*>(&hi1), sc);
+                    a[j][0]          = *reinterpret_cast<const unsigned*>(&p0);
+                    a[j][1]          = *reinterpret_cast<const unsigned*>(&p1);
+                    a[j + 4][0]      = *reinterpret_cast<const unsigned*>(&q0);
+                    a[j + 4][1]      = *reinterpret_cast<const unsigned*>(&q1);
+                }
+            } else {
+                vec::Slice d;
+                D::decode(weight + std::int64_t(s / kPerBlock) * D::kBlockBytes, s % kPerBlock,
+                          table, d);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    a[e][0] = half2_word(vec::slice_value<type>(d, e, 0),
+                                         vec::slice_value<type>(d, e, 1));
+                    a[e][1] = half2_word(vec::slice_value<type>(d, e, 2),
+                                         vec::slice_value<type>(d, e, 3));
+                }
             }
             const __half* b = stage + column * kStride + (s - step * kSlices) * 32;
 #pragma unroll
@@ -145,8 +185,17 @@ __launch_bounds__(32 * kWarps) __global__
         for (int i = 0; i < 8; ++i) {
             const int c = g * 8 + (i & 4) + (lane & 2) + (i & 1);
             if (c < columns) {
-                const int r = base + (lane & 1) + (i & 2) + 4 * h;
-                out[std::int64_t(pair_of[c]) * rows + r] = acc[g][i] * factor_of[c];
+                const int r   = base + (lane & 1) + (i & 2) + 4 * h;
+                const float v = acc[g][i] * factor_of[c];
+                const std::int64_t idx = std::int64_t(pair_of[c]) * rows + r;
+                if constexpr (Mode == OutMode::F32) {
+                    static_cast<float*>(out)[idx] = v;
+                } else if constexpr (Mode == OutMode::Bf16Relu2) {
+                    const float u = v > 0.f ? v * v : 0.f;
+                    static_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16_rn(u);
+                } else {
+                    static_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16_rn(v);
+                }
             }
         }
     }
@@ -189,13 +238,56 @@ void moe_matrix_sm70_launch(const void* const* experts, std::int64_t row_bytes, 
             throw std::invalid_argument("gguf moe matrix product (sm_70): too few listed tiles");
         }
         const dim3 grid((rows + sm70::kRows - 1) / sm70::kRows, listed, 1);
-        sm70::moe_matrix_kernel<type, J><<<grid, 32 * sm70::kWarps, 0, stream>>>(
-            experts, row_bytes, rows, k, k_padded, plane, factors, routing.sorted, routing.bounds,
-            routing.tiles + std::int64_t(width) * routing.tile_capacity, routing.tile_count + width,
-            out);
+        sm70::moe_matrix_kernel<type, J, sm70::OutMode::F32>
+            <<<grid, 32 * sm70::kWarps, 0, stream>>>(
+                experts, row_bytes, rows, k, k_padded, plane, factors, routing.sorted,
+                routing.bounds, routing.tiles + std::int64_t(width) * routing.tile_capacity,
+                routing.tile_count + width, out);
         check(cudaGetLastError(), "moe matrix product (sm_70) launch");
     };
     // The narrowest tile that holds an active expert's average pairs, as select_moe_launch picks.
+    const int average = (pairs + max_active - 1) / max_active;
+    if (average <= 16) { return launch.template operator()<16>(); }
+    if (average <= 32) { return launch.template operator()<32>(); }
+    launch.template operator()<64>();
+}
+
+template <ggml_type type>
+void moe_matrix_sm70_bf16_launch(const void* const* experts, std::int64_t row_bytes, int rows,
+                                 int k, int k_padded, const MoeRouting& routing, int max_active,
+                                 int pairs, const void* activation, __nv_bfloat16* out, bool relu2,
+                                 cudaStream_t stream) {
+    using D = vec::Decoder<type>;
+    if (rows <= 0 || rows % 32 != 0 || k % D::kBlockElems != 0 || k_padded % sm70::kStep != 0 ||
+        k_padded < k || row_bytes % D::kBlockBytes != 0 ||
+        row_bytes < std::int64_t(k / D::kBlockElems) * D::kBlockBytes || max_active <= 0 ||
+        pairs <= 0) {
+        throw std::invalid_argument("gguf moe matrix product bf16 (sm_70): unsupported geometry");
+    }
+    const auto* plane   = static_cast<const __half*>(activation);
+    const auto* factors = reinterpret_cast<const float*>(plane + std::size_t(pairs) * k_padded);
+    const auto launch   = [&]<int J>() {
+        constexpr int width = J == 16 ? 0 : J == 32 ? 1 : 2;
+        const int listed    = (pairs + J - 1) / J + max_active;
+        if (listed > routing.tile_capacity || listed > 65535) {
+            throw std::invalid_argument("gguf moe matrix product bf16 (sm_70): too few listed tiles");
+        }
+        const dim3 grid((rows + sm70::kRows - 1) / sm70::kRows, listed, 1);
+        if (relu2) {
+            sm70::moe_matrix_kernel<type, J, sm70::OutMode::Bf16Relu2>
+                <<<grid, 32 * sm70::kWarps, 0, stream>>>(
+                    experts, row_bytes, rows, k, k_padded, plane, factors, routing.sorted,
+                    routing.bounds, routing.tiles + std::int64_t(width) * routing.tile_capacity,
+                    routing.tile_count + width, out);
+        } else {
+            sm70::moe_matrix_kernel<type, J, sm70::OutMode::Bf16>
+                <<<grid, 32 * sm70::kWarps, 0, stream>>>(
+                    experts, row_bytes, rows, k, k_padded, plane, factors, routing.sorted,
+                    routing.bounds, routing.tiles + std::int64_t(width) * routing.tile_capacity,
+                    routing.tile_count + width, out);
+        }
+        check(cudaGetLastError(), "moe matrix product bf16 (sm_70) launch");
+    };
     const int average = (pairs + max_active - 1) / max_active;
     if (average <= 16) { return launch.template operator()<16>(); }
     if (average <= 32) { return launch.template operator()<32>(); }
