@@ -294,6 +294,16 @@ void p2p_wait_add_fp32_to_bf16(unsigned* local_flag, B* dst, const float* a, con
                                std::int64_t count, cudaStream_t stream);
 void p2p_wait_add_bf16(unsigned* local_flag, B* dst, const B* src, std::int64_t count,
                        cudaStream_t stream);
+inline constexpr std::size_t kRingStride = 16384; // 16 * 3072 / 3 triples per set
+void p2p_ring_next_tag(unsigned* tag, cudaStream_t stream);
+void p2p_ring2_allreduce_fp32_to_bf16(std::uint64_t* my_in, std::uint64_t* peer_in,
+                                      const float* local_in, B* local_dst, int count,
+                                      const unsigned* tag_ptr, unsigned call_id,
+                                      cudaStream_t stream);
+void p2p_ring2_bcast_send_bf16(std::uint64_t* peer_in, const B* local_src, int count,
+                               const unsigned* tag_ptr, unsigned call_id, cudaStream_t stream);
+void p2p_ring2_bcast_recv_bf16(std::uint64_t* my_in, B* local_dst, int count,
+                               const unsigned* tag_ptr, unsigned call_id, cudaStream_t stream);
 void quantize_mxfp8(const B* x, unsigned char* codes, unsigned char* scales, std::int64_t values,
                     cudaStream_t stream);
 

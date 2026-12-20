@@ -780,6 +780,136 @@ void p2p_wait_add_bf16(unsigned* local_flag, B* dst, const B* src, std::int64_t 
     add_bf16(dst, src, count, stream);
 }
 
+__global__ void p2p_ring_next_tag_kernel(unsigned* tag) {
+    if (threadIdx.x == 0) { *tag += 1u; }
+}
+
+__device__ __forceinline__ unsigned short bf16_bits(float v) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
+
+__device__ __forceinline__ float bits_to_float(unsigned short b) {
+    return __bfloat162float(__ushort_as_bfloat16(b));
+}
+
+__global__ void __launch_bounds__(256)
+    p2p_ring2_allreduce_fp32_to_bf16_kernel(std::uint64_t* __restrict__ my_in,
+                                            std::uint64_t* __restrict__ peer_in,
+                                            const float* __restrict__ local_in,
+                                            B* __restrict__ local_dst, int count,
+                                            const unsigned* __restrict__ tag_ptr,
+                                            unsigned call_id) {
+    const unsigned tag15 = (((*tag_ptr) * 256u + call_id) & 0x7fffu) | 0x8000u;
+    const std::size_t off = std::size_t(call_id & 3u) * kRingStride;
+    std::uint64_t* my_buf   = my_in + off;
+    std::uint64_t* peer_buf = peer_in + off;
+    const int triples       = (count + 2) / 3;
+    const int stride        = gridDim.x * blockDim.x;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < triples; e += stride) {
+        const int j = e * 3;
+        const unsigned short b0 = j < count ? bf16_bits(local_in[j]) : 0;
+        const unsigned short b1 = j + 1 < count ? bf16_bits(local_in[j + 1]) : 0;
+        const unsigned short b2 = j + 2 < count ? bf16_bits(local_in[j + 2]) : 0;
+        const std::uint64_t w = std::uint64_t(b0) | (std::uint64_t(b1) << 16) |
+                                (std::uint64_t(b2) << 32) | (std::uint64_t(tag15) << 48);
+        *reinterpret_cast<volatile std::uint64_t*>(peer_buf + e) = w;
+        const long long t0 = clock64();
+        std::uint64_t r;
+        for (;;) {
+            r = *reinterpret_cast<const volatile std::uint64_t*>(my_buf + e);
+            if (unsigned(r >> 48) == tag15) { break; }
+            if (clock64() - t0 > 4000000000LL) { break; }
+        }
+        *reinterpret_cast<volatile std::uint64_t*>(my_buf + e) = 0ULL;
+        const float p0 = bits_to_float(std::uint16_t(r));
+        const float p1 = bits_to_float(std::uint16_t(r >> 16));
+        const float p2 = bits_to_float(std::uint16_t(r >> 32));
+        if (j < count) { local_dst[j] = __float2bfloat16_rn(bits_to_float(b0) + p0); }
+        if (j + 1 < count) { local_dst[j + 1] = __float2bfloat16_rn(bits_to_float(b1) + p1); }
+        if (j + 2 < count) { local_dst[j + 2] = __float2bfloat16_rn(bits_to_float(b2) + p2); }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+    p2p_ring2_bcast_send_bf16_kernel(std::uint64_t* __restrict__ peer_in,
+                                     const B* __restrict__ local_src, int count,
+                                     const unsigned* __restrict__ tag_ptr, unsigned call_id) {
+    const unsigned tag15 = (((*tag_ptr) * 256u + call_id) & 0x7fffu) | 0x8000u;
+    std::uint64_t* peer_buf = peer_in + std::size_t(call_id & 3u) * kRingStride;
+    const int triples       = (count + 2) / 3;
+    const int stride        = gridDim.x * blockDim.x;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < triples; e += stride) {
+        const int j = e * 3;
+        const unsigned short b0 = j < count ? __bfloat16_as_ushort(local_src[j]) : 0;
+        const unsigned short b1 = j + 1 < count ? __bfloat16_as_ushort(local_src[j + 1]) : 0;
+        const unsigned short b2 = j + 2 < count ? __bfloat16_as_ushort(local_src[j + 2]) : 0;
+        const std::uint64_t w = std::uint64_t(b0) | (std::uint64_t(b1) << 16) |
+                                (std::uint64_t(b2) << 32) | (std::uint64_t(tag15) << 48);
+        *reinterpret_cast<volatile std::uint64_t*>(peer_buf + e) = w;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+    p2p_ring2_bcast_recv_bf16_kernel(std::uint64_t* __restrict__ my_in, B* __restrict__ local_dst,
+                                     int count, const unsigned* __restrict__ tag_ptr,
+                                     unsigned call_id) {
+    const unsigned tag15 = (((*tag_ptr) * 256u + call_id) & 0x7fffu) | 0x8000u;
+    std::uint64_t* my_buf   = my_in + std::size_t(call_id & 3u) * kRingStride;
+    const int triples       = (count + 2) / 3;
+    const int stride        = gridDim.x * blockDim.x;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < triples; e += stride) {
+        const int j        = e * 3;
+        const long long t0 = clock64();
+        std::uint64_t r;
+        for (;;) {
+            r = *reinterpret_cast<const volatile std::uint64_t*>(my_buf + e);
+            if (unsigned(r >> 48) == tag15) { break; }
+            if (clock64() - t0 > 4000000000LL) { break; }
+        }
+        *reinterpret_cast<volatile std::uint64_t*>(my_buf + e) = 0ULL;
+        if (j < count) { local_dst[j] = __ushort_as_bfloat16(std::uint16_t(r)); }
+        if (j + 1 < count) { local_dst[j + 1] = __ushort_as_bfloat16(std::uint16_t(r >> 16)); }
+        if (j + 2 < count) { local_dst[j + 2] = __ushort_as_bfloat16(std::uint16_t(r >> 32)); }
+    }
+}
+
+void p2p_ring_next_tag(unsigned* tag, cudaStream_t stream) {
+    p2p_ring_next_tag_kernel<<<1, 1, 0, stream>>>(tag);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void p2p_ring2_allreduce_fp32_to_bf16(std::uint64_t* my_in, std::uint64_t* peer_in,
+                                      const float* local_in, B* local_dst, int count,
+                                      const unsigned* tag_ptr, unsigned call_id,
+                                      cudaStream_t stream) {
+    if (count <= 0) { return; }
+    const int triples = (count + 2) / 3;
+    const unsigned blocks = unsigned(std::min((triples + 255) / 256, 16));
+    p2p_ring2_allreduce_fp32_to_bf16_kernel<<<blocks, 256, 0, stream>>>(
+        my_in, peer_in, local_in, local_dst, count, tag_ptr, call_id);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void p2p_ring2_bcast_send_bf16(std::uint64_t* peer_in, const B* local_src, int count,
+                               const unsigned* tag_ptr, unsigned call_id, cudaStream_t stream) {
+    if (count <= 0) { return; }
+    const int triples = (count + 2) / 3;
+    const unsigned blocks = unsigned(std::min((triples + 255) / 256, 16));
+    p2p_ring2_bcast_send_bf16_kernel<<<blocks, 256, 0, stream>>>(
+        peer_in, local_src, count, tag_ptr, call_id);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void p2p_ring2_bcast_recv_bf16(std::uint64_t* my_in, B* local_dst, int count,
+                               const unsigned* tag_ptr, unsigned call_id, cudaStream_t stream) {
+    if (count <= 0) { return; }
+    const int triples = (count + 2) / 3;
+    const unsigned blocks = unsigned(std::min((triples + 255) / 256, 16));
+    p2p_ring2_bcast_recv_bf16_kernel<<<blocks, 256, 0, stream>>>(
+        my_in, local_dst, count, tag_ptr, call_id);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void quantize_mxfp8(const B* x, unsigned char* codes, unsigned char* scales, std::int64_t values,
                     cudaStream_t stream) {
     const std::int64_t blocks = values / 32;
