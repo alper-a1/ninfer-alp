@@ -33,6 +33,10 @@ struct Nano {
         "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 };
 
+struct NanoHalf : Nano {
+    static constexpr int heads = Nano::heads / 2;
+};
+
 struct Flash {
     static constexpr int hidden = 5632, heads = 40, query_heads = 32, index_heads = 8;
     static constexpr int mlp = 22528, latent = 1536, width = 7168;
@@ -44,6 +48,14 @@ struct Flash {
     static constexpr char pattern[] =
         "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
 };
+
+struct FlashHalf : Flash {
+    static constexpr int heads = Flash::heads / 2;
+};
+
+template <class G> struct HalfGeometry;
+template <> struct HalfGeometry<Nano> { using type = NanoHalf; };
+template <> struct HalfGeometry<Flash> { using type = FlashHalf; };
 
 using Weight = const void*;
 
@@ -74,6 +86,9 @@ struct Layer {
     Matrix q{}, k{}, v{}, out{};
     Matrix decay{}, beta{}, gate{};
     Weight q_conv{}, k_conv{}, v_conv{}, a_log{}, dt{}, o_norm{};
+    Matrix q_peer{}, k_peer{}, v_peer{}, out_peer{};
+    Matrix decay_peer{}, beta_peer{}, gate_peer{};
+    Weight q_conv_peer{}, k_conv_peer{}, v_conv_peer{}, a_log_peer{}, dt_peer{}, o_norm_peer{};
     Matrix idx_q{}, idx_k{}, idx_w{};
     Weight idx_norm{}, idx_bias{}, idx_k_norm{}, idx_k_bias{};
     Matrix up{}, down{};

@@ -301,5 +301,9 @@ template std::size_t span_workspace_bytes<Nano>(int);
 template std::size_t span_workspace_bytes<Flash>(int);
 template void delta_spans<Nano>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
 template void delta_spans<Flash>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
+template std::size_t span_workspace_bytes<NanoHalf>(int);
+template std::size_t span_workspace_bytes<FlashHalf>(int);
+template void delta_spans<NanoHalf>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
+template void delta_spans<FlashHalf>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
 
 } // namespace ninfer::models::mistral5::kernels

@@ -30,6 +30,7 @@ struct Model {
     Weight embedding{}, readout{}, norm{};
     Matrix head{};
     bool dense_tp   = false;
+    bool delta_tp   = false;
     bool head_mxfp8 = false;
     std::array<Matrix, 2> head_tp{};
     std::array<DeviceBuffer, 2> head_mxfp8_bufs{};

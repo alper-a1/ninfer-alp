@@ -29,6 +29,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
@@ -112,7 +113,10 @@ struct Core {
     static constexpr int gdp_q = heads * key, gdp_k = 3 * gdp_q, gdp_v = 3 * heads * value,
                          gdp_beta = 3 * heads, gdp_out = heads * value,
                          attention_width = G::query_heads * 256, index_q = G::index_heads * 128;
-    static constexpr std::size_t state_stride = stride_of<G>;
+    using HalfG = typename HalfGeometry<G>::type;
+    static constexpr std::size_t state_stride      = stride_of<G>;
+    static constexpr std::size_t half_state_stride = stride_of<HalfG>;
+    bool tp_prefill_bf16                           = false;
     const Model& model;
     DeviceContext& device;
     Options options;
@@ -185,12 +189,18 @@ struct Core {
     // to the others (route()), which reply with the product rows of their pairs, and takes those
     // rows beside its own before combine(): every pair's row is the one a single device computes.
     // A hot placement (Model::owners) first numbers the routes in its order (`place`).
+    struct PeerSeq {
+        DeviceBuffer recurrence, checkpoint, trail, held;
+    };
     struct Peer {
         cudaStream_t stream       = nullptr;
         cudaStream_t dense_stream = nullptr;
+        cudaEvent_t dense_sync_ev = nullptr;
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
-        DeviceBuffer dense_tmp, dense_words, dense_products32;
+        DeviceBuffer dense_tmp, dense_words, dense_products32, branch;
+        DeviceBuffer p2p_in, p2p_out, p2p_flag, p2p_done;
+        std::vector<PeerSeq> seqs;
         std::unique_ptr<Blas> dense_blas;
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
@@ -199,6 +209,11 @@ struct Core {
     std::unique_ptr<ExpertParallelExchange> dense_exchange;
     DeviceBuffer head_left; // rank 0 left-half scratch for TP=2 lm_head when kept > 1
     DeviceBuffer dense_partial_f32; // rank 0 FP32 partial sum for Megatron down
+    DeviceBuffer p2p_r0_recv, p2p_r0_flag, p2p_r0_done;
+    bool dense_p2p            = false;
+    cudaEvent_t rank0_sync_ev = nullptr;
+    cudaEvent_t p2p_dma_ev0   = nullptr; // eager prefill DMA Rank 0 -> Rank 1
+    cudaEvent_t p2p_dma_ev1   = nullptr; // eager prefill DMA Rank 1 -> Rank 0
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
     std::size_t slot = 0;     // the exchange's, of the call that runs
@@ -289,9 +304,17 @@ struct Core {
 
     using Parts = std::span<const Part>;
 
-    std::size_t recurrent_bytes() const {
-        return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
+    std::size_t active_stride() const { return model.delta_tp ? half_state_stride : state_stride; }
+
+    std::size_t rank0_recurrent_bytes() const {
+        return active_stride() * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
     }
+
+    std::size_t peer_recurrent_bytes() const {
+        return model.delta_tp ? half_state_stride * model.recurrent : 0;
+    }
+
+    std::size_t recurrent_bytes() const { return rank0_recurrent_bytes() + peer_recurrent_bytes(); }
 
     // The target layers keep their caches in the rows of --kv-dtype (kv_rows.h); the MTP layer,
     // whose keys and values are not rounded, in BF16 rows after them.
@@ -410,7 +433,7 @@ struct Core {
 
     B* last_hidden(Sequence& s) const {
         return reinterpret_cast<B*>(static_cast<std::byte*>(s.recurrence.p) +
-                                    model.recurrent * state_stride);
+                                    model.recurrent * active_stride());
     }
 
     Core(const Model& m, DeviceContext& context, Options opt)
@@ -420,7 +443,9 @@ struct Core {
           growing(!m.banks.empty() && !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
                   vmm::granularity(context.rank(0).device) != 0),
           sequences(options.sequences) {
-        sealed_kv    = options.kv_form == KvForm::Index;
+        const char* pbf = std::getenv("NINFER_MISTRAL5_TP_PREFILL_BF16");
+        tp_prefill_bf16 = pbf && pbf[0] == '1' && pbf[1] == 0;
+        sealed_kv       = options.kv_form == KvForm::Index;
         context_rows = options.max_context;
         if (sealed_kv) {
             if (std::max(options.lookup_tokens, options.mtp_tokens) >= kSealedKVStoreColumns ||
@@ -455,7 +480,7 @@ struct Core {
                                                  device.rank(0).device, options.sequences, 256);
         }
         for (auto& s : sequences) {
-            s.recurrence = DeviceBuffer(recurrent_bytes());
+            s.recurrence = DeviceBuffer(rank0_recurrent_bytes());
             s.kv.bytes   = position_bytes() * context_rows;
             if (pages) {
                 // The pool's granules, as far as the sequence's grant reaches in every layer.
@@ -530,7 +555,7 @@ struct Core {
             reserve(q8_plane, std::size_t(q8_band) * n * sizeof(float));
             reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
         }
-        reserve(branch, recurrent_bytes());
+        reserve(branch, rank0_recurrent_bytes());
         reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
         reserve(position, kSpanChunks * sizeof(int));
         reserve(router, n * experts * sizeof(float));
@@ -620,16 +645,42 @@ struct Core {
             exchange = std::make_unique<ExpertParallelExchange>(device, input_bytes(int(n)),
                                                                 n * routes * latent * sizeof(B));
             peers.resize(device.size());
+            std::size_t dense_in_sz = 0, dense_part_sz = 0;
             if (m.dense_tp && peers.size() == 2) {
-                const std::size_t dense_in =
-                    std::max(std::size_t(n) * hidden * sizeof(B), std::size_t(8) * hidden * sizeof(B));
-                const std::size_t dense_part =
-                    std::max(std::size_t(n) * hidden * sizeof(float),
-                             std::size_t(8) * (vocab / 2) * sizeof(B));
-                dense_exchange =
-                    std::make_unique<ExpertParallelExchange>(device, dense_in, dense_part);
+                dense_in_sz =
+                    std::max({std::size_t(n) * hidden * sizeof(B),
+                              std::size_t(8) * hidden * sizeof(B),
+                              (input_bytes(int(n)) + 15) / 16 * 16});
+                dense_part_sz =
+                    std::max({std::size_t(n) * hidden * sizeof(float),
+                              std::size_t(8) * (vocab / 2) * sizeof(B),
+                              std::size_t(n) * routes * latent * sizeof(B)});
+                int can01 = 0, can10 = 0;
+                const int d0 = device.rank(0).device, d1 = device.rank(1).device;
+                if (d0 != d1) {
+                    (void)cudaDeviceCanAccessPeer(&can01, d0, d1);
+                    (void)cudaDeviceCanAccessPeer(&can10, d1, d0);
+                }
+                const char* force_staged = std::getenv("NINFER_MISTRAL5_DENSE_STAGED");
+                dense_p2p = (can01 && can10) && !(force_staged && force_staged[0] == '1');
+                if (dense_p2p) {
+                    reserve(p2p_r0_recv, dense_part_sz);
+                    reserve(p2p_r0_flag, 256);
+                    reserve(p2p_r0_done, 256);
+                    CUDA_CHECK(cudaMemsetAsync(p2p_r0_flag.p, 0, 256, stream));
+                    CUDA_CHECK(cudaMemsetAsync(p2p_r0_done.p, 0, 256, stream));
+                } else {
+                    dense_exchange =
+                        std::make_unique<ExpertParallelExchange>(device, dense_in_sz, dense_part_sz);
+                }
                 reserve(head_left, std::size_t(8) * (vocab / 2) * sizeof(B));
                 reserve(dense_partial_f32, std::size_t(n) * hidden * sizeof(float));
+                if (dense_p2p || m.delta_tp) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&rank0_sync_ev, cudaEventDisableTiming));
+                }
+                if (dense_p2p) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&p2p_dma_ev0, cudaEventDisableTiming));
+                }
             }
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
@@ -638,10 +689,31 @@ struct Core {
                 peer.local        = DeviceBuffer(n * routes * sizeof(int));
                 peer.intermediate = DeviceBuffer(n * routes * width * sizeof(B));
                 peer.workspace    = DeviceBuffer(kernels::expert_workspace_bytes<G>(int(n), routes));
-                if (dense_exchange && r == 1) {
-                    CUDA_CHECK(cudaStreamCreateWithFlags(&peer.dense_stream, cudaStreamNonBlocking));
-                    peer.dense_tmp =
-                        DeviceBuffer(std::size_t(n) * (std::max(G::mlp, width) / 2) * sizeof(B));
+                if ((dense_p2p || dense_exchange) && r == 1) {
+                    if (dense_p2p) {
+                        peer.p2p_in   = DeviceBuffer(dense_in_sz);
+                        peer.p2p_out  = DeviceBuffer(dense_part_sz);
+                        peer.p2p_flag = DeviceBuffer(256);
+                        peer.p2p_done = DeviceBuffer(256);
+                        CUDA_CHECK(cudaMemsetAsync(peer.p2p_flag.p, 0, 256, peer.stream));
+                        CUDA_CHECK(cudaMemsetAsync(peer.p2p_done.p, 0, 256, peer.stream));
+                        CUDA_CHECK(cudaEventCreateWithFlags(&p2p_dma_ev1, cudaEventDisableTiming));
+                        peer.dense_stream = peer.stream;
+                    } else {
+                        CUDA_CHECK(
+                            cudaStreamCreateWithFlags(&peer.dense_stream, cudaStreamNonBlocking));
+                    }
+                    const std::size_t ffn_tmp =
+                        std::size_t(n) * (std::max(G::mlp, width) / 2) * sizeof(B);
+                    const std::size_t delta_tmp =
+                        m.delta_tp
+                            ? (std::size_t(n) *
+                                   ((gdp_q + gdp_k + gdp_v + gdp_beta + heads + 2 * gdp_out) / 2 +
+                                    128) *
+                                   sizeof(B) +
+                               kernels::span_workspace_bytes<HalfG>(int(n)))
+                            : 0;
+                    peer.dense_tmp = DeviceBuffer(std::max(ffn_tmp, delta_tmp));
                     if (fp16 || !tensor_cores) {
                         peer.dense_products32 =
                             DeviceBuffer(kernels::product_space * sizeof(float));
@@ -651,6 +723,22 @@ struct Core {
                         const std::int64_t mv =
                             std::max(m.coded_values, std::int64_t(kHeadRows) * hidden);
                         peer.dense_words = DeviceBuffer(mv * sizeof(B));
+                    }
+                    if (dense_p2p || m.delta_tp) {
+                        CUDA_CHECK(cudaEventCreateWithFlags(&peer.dense_sync_ev,
+                                                            cudaEventDisableTiming));
+                    }
+                    if (m.delta_tp) {
+                        const std::size_t prb = peer_recurrent_bytes();
+                        peer.seqs.resize(options.sequences);
+                        for (auto& ps : peer.seqs) {
+                            ps.recurrence = DeviceBuffer(prb);
+                            ps.checkpoint = DeviceBuffer(prb);
+                            if (trail_rows) { ps.trail = DeviceBuffer(trail_rows * prb); }
+                            if (options.holds) { ps.held = DeviceBuffer(prb); }
+                            CUDA_CHECK(cudaMemsetAsync(ps.recurrence.p, 0, prb, peer.dense_stream));
+                        }
+                        peer.branch = DeviceBuffer(prb);
                     }
                 }
             }
@@ -754,11 +842,19 @@ struct Core {
             (void)ninfer::wait_for_stream(peer.stream);
             if (peer.dense_stream) {
                 (void)ninfer::wait_for_stream(peer.dense_stream);
+                peer.seqs.clear();
+                peer.branch           = {};
+                peer.p2p_in           = {};
+                peer.p2p_out          = {};
+                peer.p2p_flag         = {};
+                peer.p2p_done         = {};
                 peer.dense_tmp        = {};
                 peer.dense_words      = {};
                 peer.dense_products32 = {};
                 peer.dense_blas.reset();
-                (void)cudaStreamDestroy(peer.dense_stream);
+                if (peer.dense_sync_ev) { (void)cudaEventDestroy(peer.dense_sync_ev); }
+                if (p2p_dma_ev1 && r == 1) { (void)cudaEventDestroy(p2p_dma_ev1); p2p_dma_ev1 = nullptr; }
+                if (peer.dense_stream != peer.stream) { (void)cudaStreamDestroy(peer.dense_stream); }
             }
             peer.delivery.reset();
             peer.local        = {};
@@ -766,6 +862,8 @@ struct Core {
             peer.workspace    = {};
             (void)cudaStreamDestroy(peer.stream);
         }
+        if (rank0_sync_ev) { (void)cudaEventDestroy(rank0_sync_ev); }
+        if (p2p_dma_ev0) { (void)cudaEventDestroy(p2p_dma_ev0); }
         dense_exchange.reset();
         exchange.reset();
     }
@@ -941,8 +1039,13 @@ struct Core {
             const std::size_t n = options.prefill_chunk;
             const std::uint64_t dense_peer =
                 model.dense_tp && device.size() == 2
-                    ? (std::size_t(n) * (std::max(G::mlp, width) / 2 + 2 * hidden) * sizeof(B) +
+                    ? (std::size_t(n) *
+                           ((gdp_q + gdp_k + gdp_v + gdp_beta + heads + 2 * gdp_out) / 2 +
+                            3 * hidden) *
+                           sizeof(B) +
+                       kernels::span_workspace_bytes<HalfG>(int(n)) +
                        kernels::product_space * sizeof(float) +
+                       (model.delta_tp ? peer_recurrent_bytes() * (options.sequences * (trail_rows + 3) + 1) : 0) +
                        std::size_t(std::max(model.coded_values, std::int64_t(kHeadRows) * hidden)) *
                            sizeof(B))
                     : 0;
@@ -1280,20 +1383,128 @@ struct Core {
                                 CUBLAS_GEMM_DEFAULT));
     }
 
+    void peer_linears(Peer& peer, std::span<const kernels::Projection> parts, const B* x, int cols,
+                      int n) {
+        if (n <= kernels::projection_tokens) {
+            kernels::project(parts.data(), int(parts.size()), x, cols, n, peer.dense_stream);
+            return;
+        }
+        for (const auto& pt : parts) {
+            peer_linear(peer, pt.weights, x, pt.out, pt.rows, cols, n, pt.fp32);
+        }
+    }
+
+    void peer_reset(std::uint32_t slot) {
+        if (!model.delta_tp || (!dense_p2p && !dense_exchange)) { return; }
+        RankBinding bind(device, 1);
+        auto& ps = peers[1].seqs.at(slot);
+        CUDA_CHECK(cudaMemsetAsync(ps.recurrence.p, 0, ps.recurrence.bytes, peers[1].dense_stream));
+    }
+
+    void peer_copy(const DeviceBuffer& src, DeviceBuffer& dst, std::size_t bytes,
+                   std::size_t from = 0) {
+        if (!model.delta_tp || (!dense_p2p && !dense_exchange)) { return; }
+        RankBinding bind(device, 1);
+        CUDA_CHECK(cudaMemcpyAsync(dst.p, static_cast<const std::byte*>(src.p) + from, bytes,
+                                   cudaMemcpyDeviceToDevice, peers[1].dense_stream));
+    }
+
+    void fork_dense_p2p() {
+        if (!dense_p2p) { return; }
+        CUDA_CHECK(cudaEventRecord(rank0_sync_ev, stream));
+        RankBinding bind(device, 1);
+        CUDA_CHECK(cudaStreamWaitEvent(peers[1].dense_stream, rank0_sync_ev, 0));
+    }
+
+    void join_dense_p2p() {
+        if (!dense_p2p) { return; }
+        {
+            RankBinding bind(device, 1);
+            CUDA_CHECK(cudaEventRecord(peers[1].dense_sync_ev, peers[1].dense_stream));
+        }
+        CUDA_CHECK(cudaStreamWaitEvent(stream, peers[1].dense_sync_ev, 0));
+    }
+
+    void p2p_send_down(const void* src, std::size_t bytes, bool eager_dma) {
+        if (eager_dma) {
+            CUDA_CHECK(cudaMemcpyPeerAsync(peers[1].p2p_in.p, device.rank(1).device, src,
+                                           device.rank(0).device, bytes, stream));
+            CUDA_CHECK(cudaEventRecord(p2p_dma_ev0, stream));
+            return;
+        }
+        kernels::p2p_push(peers[1].p2p_in.p, src, bytes, static_cast<unsigned*>(p2p_r0_done.p),
+                          static_cast<unsigned*>(peers[1].p2p_flag.p), stream);
+    }
+
+    // Caller binds rank 1.
+    void p2p_wait_down(Peer& peer, bool eager_dma) {
+        if (eager_dma) {
+            CUDA_CHECK(cudaStreamWaitEvent(peer.dense_stream, p2p_dma_ev0, 0));
+            return;
+        }
+        kernels::p2p_wait(static_cast<unsigned*>(peer.p2p_flag.p), peer.dense_stream);
+    }
+
+    // Caller binds rank 1.
+    void p2p_send_up(Peer& peer, std::size_t bytes, bool eager_dma) {
+        if (eager_dma) {
+            CUDA_CHECK(cudaMemcpyPeerAsync(p2p_r0_recv.p, device.rank(0).device, peer.p2p_out.p,
+                                           device.rank(1).device, bytes, peer.dense_stream));
+            CUDA_CHECK(cudaEventRecord(p2p_dma_ev1, peer.dense_stream));
+            return;
+        }
+        kernels::p2p_push(p2p_r0_recv.p, peer.p2p_out.p, bytes,
+                          static_cast<unsigned*>(peer.p2p_done.p),
+                          static_cast<unsigned*>(p2p_r0_flag.p), peer.dense_stream);
+    }
+
+    void p2p_wait_up(bool eager_dma) {
+        if (eager_dma) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, p2p_dma_ev1, 0));
+            return;
+        }
+        kernels::p2p_wait(static_cast<unsigned*>(p2p_r0_flag.p), stream);
+    }
+
     // Output-row TP=2 lm_head (verify + MTP draft + perplexity score).
     void head_linear(const B* x, B* out, int kept) {
-        if (!dense_exchange) {
+        if (!dense_p2p && !dense_exchange) {
             linear(model.head, x, out, vocab, hidden, kept);
             return;
         }
         constexpr int half_v = vocab / 2;
         for (int off = 0; off < kept; off += kernels::projection_tokens) {
-            const int m               = std::min(kernels::projection_tokens, kept - off);
-            const std::size_t in_b    = std::size_t(m) * hidden * sizeof(B);
-            const std::size_t part_b  = std::size_t(m) * half_v * sizeof(B);
-            const B* xin              = x + std::int64_t(off) * hidden;
-            B* yout                   = out + std::int64_t(off) * vocab;
-            const std::size_t ds      = dense_exchange->send(xin, in_b, stream);
+            const int m              = std::min(kernels::projection_tokens, kept - off);
+            const std::size_t in_b   = std::size_t(m) * hidden * sizeof(B);
+            const std::size_t part_b = std::size_t(m) * half_v * sizeof(B);
+            const B* xin             = x + std::int64_t(off) * hidden;
+            B* yout                  = out + std::int64_t(off) * vocab;
+            B* left                  = m == 1 ? yout : static_cast<B*>(head_left.p);
+            if (dense_p2p) {
+                Peer& peer = peers[1];
+                kernels::p2p_push(peer.p2p_in.p, xin, in_b, static_cast<unsigned*>(p2p_r0_done.p),
+                                  static_cast<unsigned*>(peer.p2p_flag.p), stream);
+                {
+                    RankBinding bind(device, 1);
+                    kernels::p2p_wait(static_cast<unsigned*>(peer.p2p_flag.p), peer.dense_stream);
+                    peer_linear(peer, model.head_tp[1], static_cast<const B*>(peer.p2p_in.p),
+                                peer.p2p_out.p, half_v, hidden, m);
+                    kernels::p2p_push(p2p_r0_recv.p, peer.p2p_out.p, part_b,
+                                      static_cast<unsigned*>(peer.p2p_done.p),
+                                      static_cast<unsigned*>(p2p_r0_flag.p), peer.dense_stream);
+                }
+                linear(model.head_tp[0], xin, left, half_v, hidden, m);
+                kernels::p2p_wait(static_cast<unsigned*>(p2p_r0_flag.p), stream);
+                if (m == 1) {
+                    CUDA_CHECK(cudaMemcpyAsync(yout + half_v, p2p_r0_recv.p, part_b,
+                                               cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    kernels::concat_halves(yout, left, static_cast<const B*>(p2p_r0_recv.p), half_v,
+                                           m, stream);
+                }
+                continue;
+            }
+            const std::size_t ds = dense_exchange->send(xin, in_b, stream);
             {
                 RankBinding bind(device, 1);
                 Peer& peer = peers[1];
@@ -1302,7 +1513,6 @@ struct Core {
                 peer_linear(peer, model.head_tp[1], px, dense_exchange->part(1), half_v, hidden, m);
                 dense_exchange->reply(1, part_b, ds, peer.dense_stream);
             }
-            B* left = m == 1 ? yout : static_cast<B*>(head_left.p);
             linear(model.head_tp[0], xin, left, half_v, hidden, m);
             const auto parts = dense_exchange->collect(part_b, ds, stream);
             if (m == 1) {
@@ -1528,6 +1738,144 @@ struct Core {
             linears(std::span(std::as_const(matrices)).first(count), x, hidden, n);
         };
         if (l.kind == 'M') {
+            if (model.delta_tp && (dense_p2p || dense_exchange)) {
+                constexpr int h_heads = HalfG::heads, h_q = h_heads * key, h_k = 3 * h_q,
+                              h_v = 3 * h_heads * value, h_beta = 3 * h_heads,
+                              h_out = h_heads * value;
+                const bool use_fp32     = (n <= kernels::projection_tokens) || !tp_prefill_bf16;
+                const std::size_t in_b  = std::size_t(n) * hidden * sizeof(B);
+                const std::size_t out_b =
+                    std::size_t(n) * hidden * (use_fp32 ? sizeof(float) : sizeof(B));
+                const bool eager_dma = n > kernels::projection_tokens;
+                std::size_t ds       = 0;
+                if (dense_p2p) {
+                    p2p_send_down(x, in_b, eager_dma);
+                } else {
+                    ds = dense_exchange->send(x, in_b, stream);
+                }
+                {
+                    RankBinding bind(device, 1);
+                    Peer& peer  = peers[1];
+                    const B* px = nullptr;
+                    if (dense_p2p) {
+                        p2p_wait_down(peer, eager_dma);
+                        px = static_cast<const B*>(peer.p2p_in.p);
+                    } else {
+                        px = static_cast<const B*>(
+                            dense_exchange->receive(1, in_b, ds, peer.dense_stream));
+                    }
+                    B* ptmp = static_cast<B*>(peer.dense_tmp.p);
+                    std::array<kernels::Projection, kernels::projection_parts> pmat;
+                    int pcnt = 0;
+                    auto pproj = [&](const Matrix& w, int dim) {
+                        B* out = ptmp;
+                        ptmp += (dim * n + 15) / 16 * 16;
+                        pmat[pcnt++] = {w, out, dim, false};
+                        return out;
+                    };
+                    kernels::Delta pd{pproj(l.q_peer, h_q),     pproj(l.k_peer, h_k),
+                                      pproj(l.v_peer, h_v),     pproj(l.beta_peer, h_beta),
+                                      pproj(l.decay_peer, h_heads), pproj(l.gate_peer, h_out),
+                                      ptmp};
+                    peer_linears(peer, std::span(std::as_const(pmat)).first(pcnt), px, hidden, n);
+                    Layer pl{};
+                    pl.q_conv = l.q_conv_peer;
+                    pl.k_conv = l.k_conv_peer;
+                    pl.v_conv = l.v_conv_peer;
+                    pl.a_log  = l.a_log_peer;
+                    pl.dt     = l.dt_peer;
+                    pl.o_norm = l.o_norm_peer;
+                    each([&](const Part& part, int row, int m, const int*) {
+                        const std::uint32_t sidx = std::uint32_t(part.sequence - sequences.data());
+                        auto& ps                 = peer.seqs[sidx];
+                        auto* pstate             = reinterpret_cast<float*>(
+                            static_cast<std::byte*>(ps.recurrence.p) + l.state * half_state_stride);
+                        auto* pconv = reinterpret_cast<B*>(pstate + kernels::state_values<HalfG>);
+                        kernels::Trail pkept;
+                        if (part.trail.p) {
+                            pkept = {static_cast<std::byte*>(ps.trail.p) +
+                                         l.state * half_state_stride,
+                                     ps.recurrence.bytes};
+                        }
+                        const kernels::Delta prows{
+                            pd.q + row * h_q,         pd.k + row * h_k,       pd.v + row * h_v,
+                            pd.beta + row * h_beta,   pd.decay + row * h_heads,
+                            pd.gate + row * h_out,    pd.out + row * h_out};
+                        kernels::delta<HalfG>(pl, prows, pconv, pstate, pd.out + n * h_heads * value,
+                                              m, pkept, peer.dense_stream);
+                    });
+                    void* pout = dense_p2p ? peer.p2p_out.p : dense_exchange->part(1);
+                    peer_linear(peer, l.out_peer, pd.out, pout, hidden, h_out, n, use_fp32);
+                    if (dense_p2p) {
+                        p2p_send_up(peer, out_b, eager_dma);
+                    } else {
+                        dense_exchange->reply(1, out_b, ds, peer.dense_stream);
+                    }
+                }
+                kernels::Delta d{project(l.q, h_q),      project(l.k, h_k),
+                                 project(l.v, h_v),      project(l.beta, h_beta),
+                                 project(l.decay, h_heads), project(l.gate, h_out),
+                                 tmp};
+                run_projections();
+                read_ahead({{l.out, hidden, h_out},
+                            {l.up, model.dense_tp ? width / 2 : width},
+                            {l.down, hidden, model.dense_tp ? width / 2 : width}});
+                each([&](const Part& part, int row, int m, const int*) {
+                    auto* state = reinterpret_cast<float*>(
+                        static_cast<std::byte*>(part.sequence->recurrence.p) +
+                        l.state * half_state_stride);
+                    auto* conv = reinterpret_cast<B*>(state + kernels::state_values<HalfG>);
+                    kernels::Trail kept;
+                    if (part.trail.p) {
+                        kept = {part.trail.p + l.state * half_state_stride, part.trail.stride};
+                    }
+                    const kernels::Delta rows{
+                        d.q + row * h_q,        d.k + row * h_k,        d.v + row * h_v,
+                        d.beta + row * h_beta,  d.decay + row * h_heads, d.gate + row * h_out,
+                        d.out + row * h_out};
+                    kernels::delta<HalfG>(l, rows, conv, state, d.out + n * h_heads * value, m,
+                                          kept, stream);
+                });
+                if (use_fp32) {
+                    auto* y0 = static_cast<float*>(dense_partial_f32.p);
+                    linear(l.out, d.out, y0, hidden, h_out, n, true);
+                    if (dense_p2p) {
+                        if (eager_dma) {
+                            p2p_wait_up(true);
+                            kernels::add_fp32_to_bf16(y, y0,
+                                                      static_cast<const float*>(p2p_r0_recv.p),
+                                                      std::int64_t(n) * hidden, stream);
+                        } else {
+                            kernels::p2p_wait_add_fp32_to_bf16(
+                                static_cast<unsigned*>(p2p_r0_flag.p), y, y0,
+                                static_cast<const float*>(p2p_r0_recv.p), std::int64_t(n) * hidden,
+                                stream);
+                        }
+                    } else {
+                        const auto parts = dense_exchange->collect(out_b, ds, stream);
+                        kernels::add_fp32_to_bf16(y, y0, static_cast<const float*>(parts[0]),
+                                                  std::int64_t(n) * hidden, stream);
+                    }
+                } else {
+                    linear(l.out, d.out, y, hidden, h_out, n, false);
+                    if (dense_p2p) {
+                        if (eager_dma) {
+                            p2p_wait_up(true);
+                            kernels::add_bf16(y, static_cast<const B*>(p2p_r0_recv.p),
+                                              std::int64_t(n) * hidden, stream);
+                        } else {
+                            kernels::p2p_wait_add_bf16(static_cast<unsigned*>(p2p_r0_flag.p), y,
+                                                       static_cast<const B*>(p2p_r0_recv.p),
+                                                       std::int64_t(n) * hidden, stream);
+                        }
+                    } else {
+                        const auto parts = dense_exchange->collect(out_b, ds, stream);
+                        kernels::add_bf16(y, static_cast<const B*>(parts[0]),
+                                          std::int64_t(n) * hidden, stream);
+                    }
+                }
+                return;
+            }
             kernels::Delta d{project(l.q, gdp_q),
                              project(l.k, gdp_k),
                              project(l.v, gdp_v),
@@ -1623,7 +1971,7 @@ struct Core {
         }
         const int* held = ids;
         if (!ranges.empty()) {
-            send_experts(l, down, ids, n);
+            if (!dense_p2p) { send_experts(l, down, ids, n); }
             held = static_cast<int*>(local.p);
             ops::gguf::moe_local_experts(ids, n * routes, 0, int(ranges[0].second),
                                          static_cast<int*>(local.p), stream);
@@ -1698,34 +2046,84 @@ struct Core {
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
         const int dim = l.kind == '-' ? G::mlp : width;
-        if (!dense_exchange) {
+        if (!dense_p2p && !dense_exchange) {
             linear(l.up, x, tmp, dim, hidden, n);
             kernels::activate(tmp, n * dim, stream);
             linear(l.down, tmp, y, hidden, dim, n);
             return;
         }
         const int half             = dim / 2;
+        const bool use_fp32        = (n <= kernels::projection_tokens) || !tp_prefill_bf16;
         const std::size_t in_bytes = std::size_t(n) * hidden * sizeof(B);
-        const std::size_t out_b    = std::size_t(n) * hidden * sizeof(float);
-        const std::size_t ds       = dense_exchange->send(x, in_bytes, stream);
+        const std::size_t out_b =
+            std::size_t(n) * hidden * (use_fp32 ? sizeof(float) : sizeof(B));
+        const bool eager_dma = n > kernels::projection_tokens;
+        std::size_t ds       = 0;
+        if (dense_p2p) {
+            p2p_send_down(x, in_bytes, eager_dma);
+        } else {
+            ds = dense_exchange->send(x, in_bytes, stream);
+        }
         {
             RankBinding bind(device, 1);
-            Peer& peer = peers[1];
-            const auto* px =
-                static_cast<const B*>(dense_exchange->receive(1, in_bytes, ds, peer.dense_stream));
+            Peer& peer  = peers[1];
+            const B* px = nullptr;
+            if (dense_p2p) {
+                p2p_wait_down(peer, eager_dma);
+                px = static_cast<const B*>(peer.p2p_in.p);
+            } else {
+                px = static_cast<const B*>(
+                    dense_exchange->receive(1, in_bytes, ds, peer.dense_stream));
+            }
             auto* ptmp = static_cast<B*>(peer.dense_tmp.p);
             peer_linear(peer, l.up_peer, px, ptmp, half, hidden, n);
             kernels::activate(ptmp, n * half, peer.dense_stream);
-            peer_linear(peer, l.down_peer, ptmp, dense_exchange->part(1), hidden, half, n, true);
-            dense_exchange->reply(1, out_b, ds, peer.dense_stream);
+            void* pout = dense_p2p ? peer.p2p_out.p : dense_exchange->part(1);
+            peer_linear(peer, l.down_peer, ptmp, pout, hidden, half, n, use_fp32);
+            if (dense_p2p) {
+                p2p_send_up(peer, out_b, eager_dma);
+            } else {
+                dense_exchange->reply(1, out_b, ds, peer.dense_stream);
+            }
         }
         linear(l.up, x, tmp, half, hidden, n);
         kernels::activate(tmp, n * half, stream);
-        auto* y0 = static_cast<float*>(dense_partial_f32.p);
-        linear(l.down, tmp, y0, hidden, half, n, true);
-        const auto parts = dense_exchange->collect(out_b, ds, stream);
-        kernels::add_fp32_to_bf16(y, y0, static_cast<const float*>(parts[0]),
-                                  std::int64_t(n) * hidden, stream);
+        if (use_fp32) {
+            auto* y0 = static_cast<float*>(dense_partial_f32.p);
+            linear(l.down, tmp, y0, hidden, half, n, true);
+            if (dense_p2p) {
+                if (eager_dma) {
+                    p2p_wait_up(true);
+                    kernels::add_fp32_to_bf16(y, y0, static_cast<const float*>(p2p_r0_recv.p),
+                                              std::int64_t(n) * hidden, stream);
+                } else {
+                    kernels::p2p_wait_add_fp32_to_bf16(static_cast<unsigned*>(p2p_r0_flag.p), y, y0,
+                                                       static_cast<const float*>(p2p_r0_recv.p),
+                                                       std::int64_t(n) * hidden, stream);
+                }
+            } else {
+                const auto parts = dense_exchange->collect(out_b, ds, stream);
+                kernels::add_fp32_to_bf16(y, y0, static_cast<const float*>(parts[0]),
+                                          std::int64_t(n) * hidden, stream);
+            }
+        } else {
+            linear(l.down, tmp, y, hidden, half, n, false);
+            if (dense_p2p) {
+                if (eager_dma) {
+                    p2p_wait_up(true);
+                    kernels::add_bf16(y, static_cast<const B*>(p2p_r0_recv.p),
+                                      std::int64_t(n) * hidden, stream);
+                } else {
+                    kernels::p2p_wait_add_bf16(static_cast<unsigned*>(p2p_r0_flag.p), y,
+                                               static_cast<const B*>(p2p_r0_recv.p),
+                                               std::int64_t(n) * hidden, stream);
+                }
+            } else {
+                const auto parts = dense_exchange->collect(out_b, ds, stream);
+                kernels::add_bf16(y, static_cast<const B*>(parts[0]), std::int64_t(n) * hidden,
+                                  stream);
+            }
+        }
     }
 
     // The routed experts after route(): `sum` takes their latent sum.
@@ -1737,6 +2135,49 @@ struct Core {
             kernels::moe<G>(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, routes,
                             stream, fast_experts);
         } else {
+            const bool p2p_exp   = dense_p2p && !ranges.empty() && peers.size() == 2;
+            const bool eager_dma = n > kernels::projection_tokens;
+            if (p2p_exp) {
+                const std::size_t pairs = std::size_t(n) * routes;
+                const std::size_t rows  = std::size_t(n) * latent * sizeof(B);
+                const std::size_t in_b  = (input_bytes(n) + 15) / 16 * 16;
+                const std::size_t out_b = pairs * latent * sizeof(B);
+                auto* in                = static_cast<std::byte*>(pack.p);
+                CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(in + rows, ids, pairs * sizeof(int),
+                                           cudaMemcpyDeviceToDevice, stream));
+                p2p_send_down(pack.p, in_b, eager_dma);
+                {
+                    RankBinding bind(device, 1);
+                    Peer& peer = peers[1];
+                    p2p_wait_down(peer, eager_dma);
+                    auto* input              = static_cast<std::byte*>(peer.p2p_in.p);
+                    auto* mine               = static_cast<int*>(peer.local.p);
+                    const auto [first, last] = ranges[1];
+                    ops::gguf::moe_local_experts(reinterpret_cast<const int*>(input + rows),
+                                                 int(pairs), int(first), int(last), mine,
+                                                 peer.stream);
+                    if (!peer.delivery) {
+                        Layer piece = l;
+                        piece.w1    = model.pieces[1][std::size_t(l.bank)].w1;
+                        piece.w2    = model.pieces[1][std::size_t(l.bank)].w2;
+                        kernels::expert_products<G>(
+                            piece, nullptr, int(last - first), mine,
+                            reinterpret_cast<const B*>(input),
+                            static_cast<B*>(peer.intermediate.p), static_cast<B*>(peer.p2p_out.p),
+                            peer.workspace.p, n, routes, peer.stream, fast_experts);
+                    } else {
+                        const auto c =
+                            peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
+                        held_products(l, *peer.delivery, c, int(last - first), mine,
+                                      reinterpret_cast<const B*>(input),
+                                      static_cast<B*>(peer.intermediate.p),
+                                      static_cast<B*>(peer.p2p_out.p), peer.workspace.p, n,
+                                      peer.stream);
+                    }
+                    p2p_send_up(peer, out_b, eager_dma);
+                }
+            }
             if (!delivery) {
                 // Rank 0's piece of the banks (the layer's own w1 and w2).
                 kernels::expert_products<G>(l, nullptr, int(ranges[0].second),
@@ -1753,7 +2194,12 @@ struct Core {
                 kernels::take_rows<G>(call.products, products, call.cached_ids, call.missing_ids,
                                       call.cpu, n, routes, stream);
             }
-            if (!ranges.empty()) {
+            if (p2p_exp) {
+                p2p_wait_up(eager_dma);
+                kernels::gather_rows<G>(static_cast<const B*>(p2p_r0_recv.p), products, ids,
+                                        int(ranges[1].first), int(ranges[1].second), n, routes,
+                                        stream);
+            } else if (!ranges.empty()) {
                 const auto parts =
                     exchange->collect(std::size_t(n) * routes * latent * sizeof(B), slot, stream);
                 for (std::size_t r = 1; r < peers.size(); ++r) {
@@ -1833,6 +2279,7 @@ struct Core {
         const int* at   = static_cast<int*>(position.p) + j;
         auto* ids       = static_cast<int*>(draft_ids.p);
         auto* state     = static_cast<B*>(draft_state.p);
+        fork_dense_p2p();
         const Part part = {&seq, 0, 1, {}};
         kernels::draft_input<G>(ids + j, model.embedding, j ? state : last_hidden(seq), nullptr,
                              d.norm_e, d.norm_h, tmp, 1, stream);
@@ -1877,6 +2324,7 @@ struct Core {
             logprob(static_cast<float*>(draft_probs.p) + j, DType::FP32, {1});
         auto scope = head_space->scope();
         ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
+        join_dense_p2p();
     }
 
     void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
@@ -1920,6 +2368,7 @@ struct Core {
         B* routed       = y + chunk * hidden;
         B* down         = routed + chunk * hidden;
         B* tmp          = down + chunk * latent;
+        fork_dense_p2p();
         kernels::embed<G>(ids, model.embedding, residual, n, stream);
         const bool image = model.vision && parts.size() == 1 && n == chunk &&
                            inject(*parts.front().sequence, n, residual);
@@ -1941,7 +2390,9 @@ struct Core {
         };
         const auto layer = [&](const Layer& l, float* residual, const int* at, int n, int limit) {
             if (l.kind == 'M') {
-                read_ahead({{l.q, gdp_q}, {l.k, gdp_k}, {l.v, gdp_v}, {l.gate, gdp_out}});
+                const int div = model.delta_tp ? 2 : 1;
+                read_ahead({{l.q, gdp_q / div}, {l.k, gdp_k / div}, {l.v, gdp_v / div},
+                            {l.gate, gdp_out / div}});
             } else if (l.kind != '-') {
                 read_ahead({{l.q, attention_width}, {l.k, 256}, {l.v, 256}});
             }
@@ -2008,7 +2459,7 @@ struct Core {
                     const Part& part = parts[i];
                     const int from = part.first, count = parts.size() == 1 ? m : part.n;
                     if (part.trail.p && count > 1) {
-                        CUDA_CHECK(cudaMemcpy2DAsync(part.trail.p + model.recurrent * state_stride,
+                        CUDA_CHECK(cudaMemcpy2DAsync(part.trail.p + model.recurrent * active_stride(),
                                                      part.trail.stride, x + from * hidden,
                                                      hidden * sizeof(B), hidden * sizeof(B),
                                                      count - 1, cudaMemcpyDeviceToDevice, stream));
@@ -2025,6 +2476,7 @@ struct Core {
         if (pending.connection) { connect(residual, {}, n); }
         if (reads_ahead) { ahead->join(stream); }
         reads_ahead = false;
+        join_dense_p2p();
     }
 
     // A first prompt would load the prompt's kernels, cuBLAS's among them, as it reaches them:
@@ -2168,6 +2620,10 @@ struct Core {
     // store, which holds the rows of the hold's page before it.
     void keep(Sequence& s) {
         copy(s.recurrence, s.held);
+        if (model.delta_tp && (dense_p2p || dense_exchange)) {
+            auto& ps = peers[1].seqs[std::uint32_t(&s - sequences.data())];
+            peer_copy(ps.recurrence, ps.held, ps.recurrence.bytes);
+        }
         if (sealed_kv) { copy(s.edges, s.held_edges); }
         s.held_at = s.position;
     }
@@ -2224,6 +2680,38 @@ struct Core {
             }
         }
         transfer(saved ? seq.checkpoint.p : seq.recurrence.p, seq.recurrence.bytes);
+        if (model.delta_tp && (dense_p2p || dense_exchange)) {
+            const std::uint32_t sidx = std::uint32_t(&seq - sequences.data());
+            auto& ps                 = peers[1].seqs[sidx];
+            auto* pdata = static_cast<std::byte*>(saved ? ps.checkpoint.p : ps.recurrence.p);
+            std::size_t pbytes = ps.recurrence.bytes;
+            CUDA_CHECK(cudaEventRecord(rank0_sync_ev, stream));
+            {
+                RankBinding bind(device, 1);
+                CUDA_CHECK(cudaStreamWaitEvent(peers[1].dense_stream, rank0_sync_ev, 0));
+                while (pbytes) {
+                    if (!page_bytes || off / page_bytes >= pages.size()) {
+                        throw std::invalid_argument("Truncated Mistral 5 context image");
+                    }
+                    std::byte* host = pages[off / page_bytes] + off % page_bytes;
+                    const auto n    = std::min(pbytes, page_bytes - off % page_bytes);
+                    if (off / page_bytes < first_page) {
+                        // held already
+                    } else if (load) {
+                        CUDA_CHECK(cudaMemcpyAsync(pdata, host, n, cudaMemcpyHostToDevice,
+                                                   peers[1].dense_stream));
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(host, pdata, n, cudaMemcpyDeviceToHost,
+                                                   peers[1].dense_stream));
+                    }
+                    off += n;
+                    pdata += n;
+                    pbytes -= n;
+                }
+                CUDA_CHECK(cudaEventRecord(peers[1].dense_sync_ev, peers[1].dense_stream));
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, peers[1].dense_sync_ev, 0));
+        }
     }
 };
 
@@ -2475,6 +2963,7 @@ void Executor::reset(std::uint32_t slot, bool keep_pages) {
         s.held_at.reset();
         s.hold_wanted.reset();
         CUDA_CHECK(cudaMemsetAsync(s.recurrence.p, 0, s.recurrence.bytes, p.stream));
+        p.peer_reset(slot);
     });
 }
 
@@ -2503,6 +2992,10 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
         auto& s       = p.sequences.at(slot);
         const auto at = s.position;
         p.copy(s.recurrence, p.branch);
+        if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
+            auto& ps = p.peers[1].seqs[slot];
+            p.peer_copy(ps.recurrence, p.peers[1].branch, ps.recurrence.bytes);
+        }
         // A sealed cache's kept pages, and its edge store, which each branch finds as it was.
         if (p.sealed_kv) {
             p.seal(s);
@@ -2513,6 +3006,10 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
         for (auto n : lengths) {
             p.step(slot, input.first(n), 1, row++);
             p.copy(p.branch, s.recurrence);
+            if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
+                auto& ps = p.peers[1].seqs[slot];
+                p.peer_copy(p.peers[1].branch, ps.recurrence, ps.recurrence.bytes);
+            }
             if (p.sealed_kv) { p.copy(p.branch_edges, s.edges, s.edges.bytes); }
             s.position = at;
             s.sealed   = sealed;
@@ -2593,6 +3090,10 @@ void Executor::commit(Indices slots, Indices kept) {
                 // parts around a hold among them.
                 s.position = base;
                 p.copy(s.trail, s.recurrence, s.recurrence.bytes);
+                if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
+                    auto& ps = p.peers[1].seqs[slots[i]];
+                    p.peer_copy(ps.trail, ps.recurrence, ps.recurrence.bytes);
+                }
                 std::uint32_t done = 0;
                 if (midround) {
                     done = *at - base;
@@ -2605,6 +3106,11 @@ void Executor::commit(Indices slots, Indices kept) {
             } else {
                 if (midround) {
                     p.copy(s.trail, s.held, s.held.bytes, (*at - base - 1) * s.recurrence.bytes);
+                    if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
+                        auto& ps = p.peers[1].seqs[slots[i]];
+                        p.peer_copy(ps.trail, ps.held, ps.held.bytes,
+                                    (*at - base - 1) * ps.recurrence.bytes);
+                    }
                     // The edge store's rows before the hold are those it has now.
                     if (p.sealed_kv) { p.copy(s.edges, s.held_edges); }
                     s.held_at = *at;
@@ -2614,6 +3120,11 @@ void Executor::commit(Indices slots, Indices kept) {
                     s.position = end;
                     p.copy(s.trail, s.recurrence, s.recurrence.bytes,
                            (kept[i] - 1) * s.recurrence.bytes);
+                    if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
+                        auto& ps = p.peers[1].seqs[slots[i]];
+                        p.peer_copy(ps.trail, ps.recurrence, ps.recurrence.bytes,
+                                    (kept[i] - 1) * ps.recurrence.bytes);
+                    }
                 }
             }
             if (inside && !midround) { p.keep(s); }
@@ -2642,6 +3153,10 @@ bool Executor::rewind(std::uint32_t slot, std::uint32_t n) {
         auto& s = p.sequences.at(slot);
         if (!s.held_at || n > s.position || s.position - n != *s.held_at) { return false; }
         p.copy(s.held, s.recurrence);
+        if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
+            auto& ps = p.peers[1].seqs[slot];
+            p.peer_copy(ps.held, ps.recurrence, ps.recurrence.bytes);
+        }
         if (p.sealed_kv) {
             // Pages below the hold's hold only rows before it; the hold's page is in the edge
             // store it began with.
@@ -2671,6 +3186,10 @@ void Executor::snapshot(std::uint32_t slot, Snapshot& at) {
         auto& s     = p.sequences.at(slot);
         at.position = s.position;
         p.copy(s.recurrence, s.checkpoint);
+        if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
+            auto& ps = p.peers[1].seqs[slot];
+            p.peer_copy(ps.recurrence, ps.checkpoint, ps.recurrence.bytes);
+        }
         if (p.sealed_kv) {
             p.copy(s.edges, s.checkpoint_edges);
             s.checkpoint_sealed = s.sealed;
@@ -2682,6 +3201,10 @@ void Executor::restore(std::uint32_t slot, const Snapshot& at) {
     (*impl_)([&](auto& p) {
         auto& s = p.sequences.at(slot);
         p.copy(s.checkpoint, s.recurrence);
+        if (p.model.delta_tp && (p.dense_p2p || p.dense_exchange)) {
+            auto& ps = p.peers[1].seqs[slot];
+            p.peer_copy(ps.checkpoint, ps.recurrence, ps.recurrence.bytes);
+        }
         if (p.sealed_kv) {
             // Pages below the checkpoint's position hold its rows: those it had sealed, and those
             // the sequence sealed since.

@@ -458,6 +458,124 @@ void concat_halves(B* dst, const B* left, const B* right, int half_cols, int row
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__device__ __forceinline__ void spin_local_flag(unsigned* local_flag) {
+    volatile unsigned* vf = local_flag;
+    unsigned long long t0 = clock64();
+    unsigned spins        = 0;
+    while (*vf == 0U) {
+        if ((++spins & 4095U) == 0U) {
+            if (clock64() - t0 > 30000000000ULL) {
+                printf("ninfer: mistral5 direct P2P wait timed out\n");
+                __trap();
+            }
+        }
+    }
+    __threadfence_system();
+    *vf = 0U;
+}
+
+__global__ void p2p_push_single_kernel(uint4* __restrict__ peer_dst,
+                                       const uint4* __restrict__ local_src,
+                                       std::size_t vecs, unsigned* peer_flag) {
+    for (std::size_t i = threadIdx.x; i < vecs; i += blockDim.x) { peer_dst[i] = local_src[i]; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *reinterpret_cast<volatile unsigned*>(peer_flag) = 1U;
+    }
+}
+
+__global__ void p2p_push_multi_kernel(uint4* __restrict__ peer_dst,
+                                      const uint4* __restrict__ local_src,
+                                      std::size_t vecs, unsigned* local_done,
+                                      unsigned* peer_flag) {
+    const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+    for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < vecs; i += stride) {
+        peer_dst[i] = local_src[i];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const unsigned prev = atomicAdd(local_done, 1U);
+        if (prev + 1U == gridDim.x) {
+            *local_done                                      = 0U;
+            *reinterpret_cast<volatile unsigned*>(peer_flag) = 1U;
+        }
+    }
+}
+
+__global__ void p2p_wait_kernel(unsigned* local_flag) {
+    if (threadIdx.x == 0) { spin_local_flag(local_flag); }
+}
+
+__global__ void p2p_wait_add_fp32_to_bf16_single_kernel(unsigned* local_flag, B* __restrict__ dst,
+                                                        const float* __restrict__ a,
+                                                        const float* __restrict__ b,
+                                                        std::int64_t count) {
+    if (threadIdx.x == 0) { spin_local_flag(local_flag); }
+    __syncthreads();
+    for (std::int64_t i = threadIdx.x; i < count; i += blockDim.x) {
+        dst[i] = __float2bfloat16(a[i] + b[i]);
+    }
+}
+
+__global__ void p2p_wait_add_bf16_single_kernel(unsigned* local_flag, B* __restrict__ dst,
+                                                const B* __restrict__ src, std::int64_t count) {
+    if (threadIdx.x == 0) { spin_local_flag(local_flag); }
+    __syncthreads();
+    for (std::int64_t i = threadIdx.x; i < count; i += blockDim.x) {
+        dst[i] = __float2bfloat16(__bfloat162float(dst[i]) + __bfloat162float(src[i]));
+    }
+}
+
+} // namespace
+
+void p2p_push(void* peer_dst, const void* local_src, std::size_t bytes, unsigned* local_done,
+              unsigned* peer_flag, cudaStream_t stream) {
+    const std::size_t vecs = bytes / sizeof(uint4);
+    if (vecs <= 4096) {
+        p2p_push_single_kernel<<<1, 256, 0, stream>>>(
+            static_cast<uint4*>(peer_dst), static_cast<const uint4*>(local_src), vecs, peer_flag);
+    } else {
+        const unsigned blocks = unsigned(std::min<std::size_t>((vecs + 255) / 256, 80));
+        p2p_push_multi_kernel<<<blocks, 256, 0, stream>>>(
+            static_cast<uint4*>(peer_dst), static_cast<const uint4*>(local_src), vecs, local_done,
+            peer_flag);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void p2p_wait(unsigned* local_flag, cudaStream_t stream) {
+    p2p_wait_kernel<<<1, 1, 0, stream>>>(local_flag);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void p2p_wait_add_fp32_to_bf16(unsigned* local_flag, B* dst, const float* a, const float* b,
+                               std::int64_t count, cudaStream_t stream) {
+    if (count <= 0) { return; }
+    if (count <= 32768) {
+        p2p_wait_add_fp32_to_bf16_single_kernel<<<1, 256, 0, stream>>>(local_flag, dst, a, b, count);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    p2p_wait(local_flag, stream);
+    add_fp32_to_bf16(dst, a, b, count, stream);
+}
+
+void p2p_wait_add_bf16(unsigned* local_flag, B* dst, const B* src, std::int64_t count,
+                       cudaStream_t stream) {
+    if (count <= 0) { return; }
+    if (count <= 32768) {
+        p2p_wait_add_bf16_single_kernel<<<1, 256, 0, stream>>>(local_flag, dst, src, count);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    p2p_wait(local_flag, stream);
+    add_bf16(dst, src, count, stream);
+}
+
 void quantize_mxfp8(const B* x, unsigned char* codes, unsigned char* scales, std::int64_t values,
                     cudaStream_t stream) {
     const std::int64_t blocks = values / 32;

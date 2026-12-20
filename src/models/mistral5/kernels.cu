@@ -1134,5 +1134,7 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void save_embeddings<G>(const float*, B*, int, cudaStream_t);
 NINFER_MISTRAL5_KERNELS(Nano)
 NINFER_MISTRAL5_KERNELS(Flash)
+template void delta<NanoHalf>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);
+template void delta<FlashHalf>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);
 #undef NINFER_MISTRAL5_KERNELS
 } // namespace ninfer::models::mistral5::kernels

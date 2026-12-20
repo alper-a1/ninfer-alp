@@ -263,6 +263,13 @@ void add_bf16(B* dst, const B* src, std::int64_t count, cudaStream_t stream);
 void add_fp32_to_bf16(B* dst, const float* a, const float* b, std::int64_t count, cudaStream_t stream);
 void concat_halves(B* dst, const B* left, const B* right, int half_cols, int rows,
                    cudaStream_t stream);
+void p2p_push(void* peer_dst, const void* local_src, std::size_t bytes, unsigned* local_done,
+              unsigned* peer_flag, cudaStream_t stream);
+void p2p_wait(unsigned* local_flag, cudaStream_t stream);
+void p2p_wait_add_fp32_to_bf16(unsigned* local_flag, B* dst, const float* a, const float* b,
+                               std::int64_t count, cudaStream_t stream);
+void p2p_wait_add_bf16(unsigned* local_flag, B* dst, const B* src, std::int64_t count,
+                       cudaStream_t stream);
 void quantize_mxfp8(const B* x, unsigned char* codes, unsigned char* scales, std::int64_t values,
                     cudaStream_t stream);
 
