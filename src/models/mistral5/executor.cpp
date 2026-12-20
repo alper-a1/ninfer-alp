@@ -186,13 +186,19 @@ struct Core {
     // rows beside its own before combine(): every pair's row is the one a single device computes.
     // A hot placement (Model::owners) first numbers the routes in its order (`place`).
     struct Peer {
-        cudaStream_t stream = nullptr;
+        cudaStream_t stream       = nullptr;
+        cudaStream_t dense_stream = nullptr;
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
+        DeviceBuffer dense_tmp, dense_words, dense_products32;
+        std::unique_ptr<Blas> dense_blas;
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::vector<Peer> peers; // by rank; rank 0's is unused
     std::unique_ptr<ExpertParallelExchange> exchange;
+    std::unique_ptr<ExpertParallelExchange> dense_exchange;
+    DeviceBuffer head_left; // rank 0 left-half scratch for TP=2 lm_head when kept > 1
+    DeviceBuffer dense_partial_f32; // rank 0 FP32 partial sum for Megatron down
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
     std::size_t slot = 0;     // the exchange's, of the call that runs
@@ -614,6 +620,17 @@ struct Core {
             exchange = std::make_unique<ExpertParallelExchange>(device, input_bytes(int(n)),
                                                                 n * routes * latent * sizeof(B));
             peers.resize(device.size());
+            if (m.dense_tp && peers.size() == 2) {
+                const std::size_t dense_in =
+                    std::max(std::size_t(n) * hidden * sizeof(B), std::size_t(8) * hidden * sizeof(B));
+                const std::size_t dense_part =
+                    std::max(std::size_t(n) * hidden * sizeof(float),
+                             std::size_t(8) * (vocab / 2) * sizeof(B));
+                dense_exchange =
+                    std::make_unique<ExpertParallelExchange>(device, dense_in, dense_part);
+                reserve(head_left, std::size_t(8) * (vocab / 2) * sizeof(B));
+                reserve(dense_partial_f32, std::size_t(n) * hidden * sizeof(float));
+            }
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
                 Peer& peer = peers[r];
@@ -621,6 +638,21 @@ struct Core {
                 peer.local        = DeviceBuffer(n * routes * sizeof(int));
                 peer.intermediate = DeviceBuffer(n * routes * width * sizeof(B));
                 peer.workspace    = DeviceBuffer(kernels::expert_workspace_bytes<G>(int(n), routes));
+                if (dense_exchange && r == 1) {
+                    CUDA_CHECK(cudaStreamCreateWithFlags(&peer.dense_stream, cudaStreamNonBlocking));
+                    peer.dense_tmp =
+                        DeviceBuffer(std::size_t(n) * (std::max(G::mlp, width) / 2) * sizeof(B));
+                    if (fp16 || !tensor_cores) {
+                        peer.dense_products32 =
+                            DeviceBuffer(kernels::product_space * sizeof(float));
+                    }
+                    if (!fp16) { peer.dense_blas = std::make_unique<Blas>(); }
+                    if (m.coded) {
+                        const std::int64_t mv =
+                            std::max(m.coded_values, std::int64_t(kHeadRows) * hidden);
+                        peer.dense_words = DeviceBuffer(mv * sizeof(B));
+                    }
+                }
             }
             plan_place();
         }
@@ -720,12 +752,21 @@ struct Core {
             if (!peer.stream) { continue; }
             RankBinding bind(device, r);
             (void)ninfer::wait_for_stream(peer.stream);
+            if (peer.dense_stream) {
+                (void)ninfer::wait_for_stream(peer.dense_stream);
+                peer.dense_tmp        = {};
+                peer.dense_words      = {};
+                peer.dense_products32 = {};
+                peer.dense_blas.reset();
+                (void)cudaStreamDestroy(peer.dense_stream);
+            }
             peer.delivery.reset();
             peer.local        = {};
             peer.intermediate = {};
             peer.workspace    = {};
             (void)cudaStreamDestroy(peer.stream);
         }
+        dense_exchange.reset();
         exchange.reset();
     }
 
@@ -898,9 +939,16 @@ struct Core {
         std::vector<double> weights = options.expert_split;
         if (weights.empty()) {
             const std::size_t n = options.prefill_chunk;
+            const std::uint64_t dense_peer =
+                model.dense_tp && device.size() == 2
+                    ? (std::size_t(n) * (std::max(G::mlp, width) / 2 + 2 * hidden) * sizeof(B) +
+                       kernels::product_space * sizeof(float) +
+                       std::size_t(std::max(model.coded_values, std::int64_t(kHeadRows) * hidden)) *
+                           sizeof(B))
+                    : 0;
             const std::uint64_t peer =
                 n * routes * (width + latent) * sizeof(B) + input_bytes(int(n)) +
-                kernels::expert_workspace_bytes<G>(int(n), routes) +
+                kernels::expert_workspace_bytes<G>(int(n), routes) + dense_peer +
                 ExpertDeliveryOptions{}.keep_free_bytes;
             const auto free = rank_free_bytes(device);
             std::vector<double> room(device.size());
@@ -1154,7 +1202,7 @@ struct Core {
             kernels::project(&one, 1, x, cols, n, stream);
             return;
         }
-        if (integer_layers && !fp32 && rows % 128 == 0 && cols % 512 == 0) {
+        if (integer_layers && !model.dense_tp && !fp32 && rows % 128 == 0 && cols % 512 == 0) {
             integer_linear(w, x, static_cast<B*>(out), rows, cols, n);
             return;
         }
@@ -1197,6 +1245,74 @@ struct Core {
             return;
         }
         for (const auto& p : parts) { linear(p.weights, x, p.out, p.rows, cols, n, p.fp32); }
+    }
+
+    // Linear projection executed on peer rank 1's dense_stream (caller binds rank 1).
+    void peer_linear(Peer& peer, const Matrix& w, const B* x, void* out, int rows, int cols, int n,
+                     bool fp32 = false) {
+        if (n <= kernels::projection_tokens && cols % 256 == 0) {
+            const kernels::Projection one{w, out, rows, fp32};
+            kernels::project(&one, 1, x, cols, n, peer.dense_stream);
+            return;
+        }
+        Weight weights = w.data;
+        if (w.encoded()) {
+            auto* dst = static_cast<B*>(peer.dense_words.p);
+            kernels::decode(w, 0, rows, cols, dst, peer.dense_stream);
+            if (fp16) { kernels::to_half(dst, std::int64_t(rows) * cols, peer.dense_stream); }
+            weights = dst;
+        }
+        if (fp16) {
+            kernels::linear_fp16(weights, w.encoded(), x, out, rows, rows, cols, n, fp32,
+                                 peer.dense_products32.p, peer.dense_stream);
+            return;
+        }
+        if (!tensor_cores) {
+            kernels::linear_fp32(weights, x, out, rows, rows, cols, n, fp32,
+                                 static_cast<float*>(peer.dense_products32.p),
+                                 peer.dense_blas->handle, peer.dense_stream);
+            return;
+        }
+        const float alpha = 1.f, beta = 0.f;
+        check_blas(cublasGemmEx(peer.dense_blas->handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols,
+                                &alpha, weights, CUDA_R_16BF, cols, x, CUDA_R_16BF, cols, &beta,
+                                out, fp32 ? CUDA_R_32F : CUDA_R_16BF, rows, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT));
+    }
+
+    // Output-row TP=2 lm_head (verify + MTP draft + perplexity score).
+    void head_linear(const B* x, B* out, int kept) {
+        if (!dense_exchange) {
+            linear(model.head, x, out, vocab, hidden, kept);
+            return;
+        }
+        constexpr int half_v = vocab / 2;
+        for (int off = 0; off < kept; off += kernels::projection_tokens) {
+            const int m               = std::min(kernels::projection_tokens, kept - off);
+            const std::size_t in_b    = std::size_t(m) * hidden * sizeof(B);
+            const std::size_t part_b  = std::size_t(m) * half_v * sizeof(B);
+            const B* xin              = x + std::int64_t(off) * hidden;
+            B* yout                   = out + std::int64_t(off) * vocab;
+            const std::size_t ds      = dense_exchange->send(xin, in_b, stream);
+            {
+                RankBinding bind(device, 1);
+                Peer& peer = peers[1];
+                const auto* px =
+                    static_cast<const B*>(dense_exchange->receive(1, in_b, ds, peer.dense_stream));
+                peer_linear(peer, model.head_tp[1], px, dense_exchange->part(1), half_v, hidden, m);
+                dense_exchange->reply(1, part_b, ds, peer.dense_stream);
+            }
+            B* left = m == 1 ? yout : static_cast<B*>(head_left.p);
+            linear(model.head_tp[0], xin, left, half_v, hidden, m);
+            const auto parts = dense_exchange->collect(part_b, ds, stream);
+            if (m == 1) {
+                CUDA_CHECK(cudaMemcpyAsync(yout + half_v, parts[0], part_b,
+                                           cudaMemcpyDeviceToDevice, stream));
+            } else {
+                kernels::concat_halves(yout, left, static_cast<const B*>(parts[0]), half_v, m,
+                                       stream);
+            }
+        }
     }
 
     // The tower's attention: every patch of the image attends all n patches in 16 heads of 128,
@@ -1420,7 +1536,7 @@ struct Core {
                              project(l.gate, gdp_out),
                              tmp};
             run_projections();
-            read_ahead({{l.out, hidden, gdp_out}, {l.up, width}, {l.down, hidden, width}});
+            read_ahead({{l.out, hidden, gdp_out}, {l.up, model.dense_tp ? width / 2 : width}, {l.down, hidden, model.dense_tp ? width / 2 : width}});
             each([&](const Part& part, int row, int m, const int*) {
                 auto* state = reinterpret_cast<float*>(
                     static_cast<std::byte*>(part.sequence->recurrence.p) + l.state * state_stride);
@@ -1449,7 +1565,7 @@ struct Core {
         if (indexed) { a.idx_k = project(l.idx_k, 128); }
         if (selects) { a.idx_weight = project(l.idx_w, G::index_heads); }
         run_projections();
-        read_ahead({{l.out, hidden, attention_width}, {l.up, width}, {l.down, hidden, width}});
+        read_ahead({{l.out, hidden, attention_width}, {l.up, model.dense_tp ? width / 2 : width}, {l.down, hidden, model.dense_tp ? width / 2 : width}});
         if (indexed) {
             kernels::norm(a.idx_k, l.idx_k_norm, l.idx_k_bias, a.idx_k, 128, n, stream);
         }
@@ -1581,10 +1697,35 @@ struct Core {
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
-        int dim = l.kind == '-' ? G::mlp : width;
-        linear(l.up, x, tmp, dim, hidden, n);
-        kernels::activate(tmp, n * dim, stream);
-        linear(l.down, tmp, y, hidden, dim, n);
+        const int dim = l.kind == '-' ? G::mlp : width;
+        if (!dense_exchange) {
+            linear(l.up, x, tmp, dim, hidden, n);
+            kernels::activate(tmp, n * dim, stream);
+            linear(l.down, tmp, y, hidden, dim, n);
+            return;
+        }
+        const int half             = dim / 2;
+        const std::size_t in_bytes = std::size_t(n) * hidden * sizeof(B);
+        const std::size_t out_b    = std::size_t(n) * hidden * sizeof(float);
+        const std::size_t ds       = dense_exchange->send(x, in_bytes, stream);
+        {
+            RankBinding bind(device, 1);
+            Peer& peer = peers[1];
+            const auto* px =
+                static_cast<const B*>(dense_exchange->receive(1, in_bytes, ds, peer.dense_stream));
+            auto* ptmp = static_cast<B*>(peer.dense_tmp.p);
+            peer_linear(peer, l.up_peer, px, ptmp, half, hidden, n);
+            kernels::activate(ptmp, n * half, peer.dense_stream);
+            peer_linear(peer, l.down_peer, ptmp, dense_exchange->part(1), hidden, half, n, true);
+            dense_exchange->reply(1, out_b, ds, peer.dense_stream);
+        }
+        linear(l.up, x, tmp, half, hidden, n);
+        kernels::activate(tmp, n * half, stream);
+        auto* y0 = static_cast<float*>(dense_partial_f32.p);
+        linear(l.down, tmp, y0, hidden, half, n, true);
+        const auto parts = dense_exchange->collect(out_b, ds, stream);
+        kernels::add_fp32_to_bf16(y, y0, static_cast<const float*>(parts[0]),
+                                  std::int64_t(n) * hidden, stream);
     }
 
     // The routed experts after route(): `sum` takes their latent sum.
@@ -1730,7 +1871,7 @@ struct Core {
             ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
         } else {
-            linear(model.head, state, logits.p, vocab, hidden, 1);
+            head_linear(state, static_cast<B*>(logits.p), 1);
         }
         Tensor token(ids + j + 1, DType::I32, {1}),
             logprob(static_cast<float*>(draft_probs.p) + j, DType::FP32, {1});
@@ -1877,8 +2018,8 @@ struct Core {
                 }
             }
             if (kept) {
-                linear(model.head, x + (outputs - kept) * hidden,
-                       static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
+                head_linear(x + (outputs - kept) * hidden,
+                            static_cast<B*>(logits.p) + first * vocab, kept);
             }
         }
         if (pending.connection) { connect(residual, {}, n); }

@@ -77,6 +77,7 @@ struct Layer {
     Matrix idx_q{}, idx_k{}, idx_w{};
     Weight idx_norm{}, idx_bias{}, idx_k_norm{}, idx_k_bias{};
     Matrix up{}, down{};
+    Matrix up_peer{}, down_peer{};
     Matrix router{}, compress{}, expand{};
     Weight shortcut{}, pre_norm{}, bias{}, latent_norm{};
     Weight w1{}, w2{};

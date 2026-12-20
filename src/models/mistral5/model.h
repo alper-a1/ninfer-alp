@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/device_buffer.h"
 #include "core/weight.h"
+#include <array>
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
 #include "models/expert_parallel.h"
@@ -27,6 +29,10 @@ struct Model {
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
     Matrix head{};
+    bool dense_tp   = false;
+    bool head_mxfp8 = false;
+    std::array<Matrix, 2> head_tp{};
+    std::array<DeviceBuffer, 2> head_mxfp8_bufs{};
     // Flash's geometry (weights.h), Nano's otherwise.
     bool flash = false;
     bool coded = false; // some matrix is encoded (Matrix::encoded)

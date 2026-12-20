@@ -379,4 +379,94 @@ void round_q8_0(const B* x, std::int64_t values, void* out, cudaStream_t stream)
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void add_bf16_kernel(B* __restrict__ dst, const B* __restrict__ src,
+                                std::int64_t count) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    dst[i] = __float2bfloat16(__bfloat162float(dst[i]) + __bfloat162float(src[i]));
+}
+
+__global__ void concat_halves_kernel(B* __restrict__ dst, const B* __restrict__ left,
+                                     const B* __restrict__ right, int half_cols, int rows) {
+    const std::int64_t total = std::int64_t(rows) * half_cols;
+    const std::int64_t i     = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) { return; }
+    const int row = int(i / half_cols);
+    const int col = int(i % half_cols);
+    const std::int64_t out_row = std::int64_t(row) * (2 * half_cols);
+    dst[out_row + col]             = left[i];
+    dst[out_row + half_cols + col] = right[i];
+}
+
+__global__ void quantize_mxfp8_kernel(const B* __restrict__ x, unsigned char* __restrict__ codes,
+                                      unsigned char* __restrict__ scales, std::int64_t blocks) {
+    const std::int64_t block = (std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+    if (block >= blocks) { return; }
+    const int lane = int(threadIdx.x & 31);
+    const float v  = __bfloat162float(x[block * 32 + lane]);
+    float most     = fabsf(v);
+    for (int o = 16; o; o /= 2) { most = fmaxf(most, __shfl_xor_sync(~0U, most, o)); }
+    unsigned char sc = 0;
+    float inv        = 0.0F;
+    if (most > 0.0F) {
+        const float raw    = most / 448.0F;
+        const unsigned raw_u = __float_as_uint(raw);
+        int exp            = int((raw_u >> 23) & 0xffU) - 127;
+        if ((raw_u & 0x7fffffU) != 0) { ++exp; }
+        int biased = exp + 127;
+        if (biased < 1) { biased = 1; }
+        if (biased > 246) { biased = 246; }
+        sc  = static_cast<unsigned char>(biased);
+        inv = __uint_as_float(static_cast<unsigned>(254 - biased) << 23);
+    }
+    if (lane == 0) { scales[block] = sc; }
+    codes[block * 32 + lane] = ops::kv_cache_fp8_quant_code(v, inv);
+}
+
+} // namespace
+
+void add_bf16(B* dst, const B* src, std::int64_t count, cudaStream_t stream) {
+    if (count <= 0) { return; }
+    add_bf16_kernel<<<unsigned((count + 255) / 256), 256, 0, stream>>>(dst, src, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+__global__ void add_fp32_to_bf16_kernel(B* __restrict__ dst, const float* __restrict__ a,
+                                        const float* __restrict__ b, std::int64_t count) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    dst[i] = __float2bfloat16(a[i] + b[i]);
+}
+} // namespace
+
+void add_fp32_to_bf16(B* dst, const float* a, const float* b, std::int64_t count,
+                      cudaStream_t stream) {
+    if (count <= 0) { return; }
+    add_fp32_to_bf16_kernel<<<unsigned((count + 255) / 256), 256, 0, stream>>>(dst, a, b, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void concat_halves(B* dst, const B* left, const B* right, int half_cols, int rows,
+                   cudaStream_t stream) {
+    const std::int64_t total = std::int64_t(rows) * half_cols;
+    if (total <= 0) { return; }
+    concat_halves_kernel<<<unsigned((total + 255) / 256), 256, 0, stream>>>(
+        dst, left, right, half_cols, rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void quantize_mxfp8(const B* x, unsigned char* codes, unsigned char* scales, std::int64_t values,
+                    cudaStream_t stream) {
+    const std::int64_t blocks = values / 32;
+    if (values % 32 || blocks == 0) {
+        throw std::logic_error("Mistral 5: MXFP8 rows need whole 32-value blocks");
+    }
+    quantize_mxfp8_kernel<<<unsigned((blocks + 7) / 8), 256, 0, stream>>>(
+        x, codes, scales, blocks);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::models::mistral5::kernels

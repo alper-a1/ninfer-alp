@@ -259,5 +259,11 @@ void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStr
 // out <- `values` BF16 values (a whole number of 32-value blocks) as ggml Q8_0 blocks of 34 bytes,
 // for --fast-prefill's integer products.
 void round_q8_0(const B* x, std::int64_t values, void* out, cudaStream_t stream);
+void add_bf16(B* dst, const B* src, std::int64_t count, cudaStream_t stream);
+void add_fp32_to_bf16(B* dst, const float* a, const float* b, std::int64_t count, cudaStream_t stream);
+void concat_halves(B* dst, const B* left, const B* right, int half_cols, int rows,
+                   cudaStream_t stream);
+void quantize_mxfp8(const B* x, unsigned char* codes, unsigned char* scales, std::int64_t values,
+                    cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5::kernels
