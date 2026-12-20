@@ -638,8 +638,13 @@ __global__ void p2p_wait_add_fp32_to_bf16_single_kernel(unsigned* local_flag, B*
                                                         std::int64_t count) {
     if (threadIdx.x == 0) { spin_local_flag(local_flag); }
     __syncthreads();
-    for (std::int64_t i = threadIdx.x; i < count; i += blockDim.x) {
-        dst[i] = __float2bfloat16(a[i] + b[i]);
+    const std::int64_t quads = count / 4;
+    const auto* a4           = reinterpret_cast<const float4*>(a);
+    const auto* b4           = reinterpret_cast<const float4*>(b);
+    auto* d2                 = reinterpret_cast<uint2*>(dst);
+    for (std::int64_t i = threadIdx.x; i < quads; i += blockDim.x) {
+        const float4 va = a4[i], vb = b4[i];
+        d2[i] = {pack(va.x + vb.x, va.y + vb.y), pack(va.z + vb.z, va.w + vb.w)};
     }
 }
 
@@ -677,7 +682,7 @@ void p2p_wait(unsigned* local_flag, cudaStream_t stream) {
 void p2p_wait_add_fp32_to_bf16(unsigned* local_flag, B* dst, const float* a, const float* b,
                                std::int64_t count, cudaStream_t stream) {
     if (count <= 0) { return; }
-    if (count <= 65536) {
+    if (count <= 16384) {
         p2p_wait_add_fp32_to_bf16_single_kernel<<<1, 256, 0, stream>>>(local_flag, dst, a, b, count);
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -689,7 +694,7 @@ void p2p_wait_add_fp32_to_bf16(unsigned* local_flag, B* dst, const float* a, con
 void p2p_wait_add_bf16(unsigned* local_flag, B* dst, const B* src, std::int64_t count,
                        cudaStream_t stream) {
     if (count <= 0) { return; }
-    if (count <= 65536) {
+    if (count <= 16384) {
         p2p_wait_add_bf16_single_kernel<<<1, 256, 0, stream>>>(local_flag, dst, src, count);
         CUDA_CHECK(cudaGetLastError());
         return;

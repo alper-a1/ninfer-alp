@@ -846,6 +846,124 @@ void combine(const Layer& l, const B* products, const float* weights, B* result,
 }
 
 template <class G>
+__global__ void conv_qkv_batched_kernel(Delta d, Weight q_w, Weight k_w, Weight v_w,
+                                        DeltaBatch batch) {
+    constexpr int q_dim = G::heads * key, k_dim = 3 * q_dim, v_dim = 3 * G::heads * value;
+    const int p = int(blockIdx.y);
+    const int g = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (g >= q_dim + k_dim + v_dim) { return; }
+    B* x;
+    Weight w;
+    int dim, c, off;
+    if (g < q_dim) {
+        x = d.q; w = q_w; dim = q_dim; c = g; off = 0;
+    } else if (g < q_dim + k_dim) {
+        x = d.k; w = k_w; dim = k_dim; c = g - q_dim; off = 3 * q_dim;
+    } else {
+        x = d.v; w = v_w; dim = v_dim; c = g - q_dim - k_dim; off = 3 * (q_dim + k_dim);
+    }
+    const int row    = batch.first[p];
+    const int m      = batch.n[p];
+    B* past          = batch.conv[p] + off;
+    const Trail tr   = batch.trail[p];
+    B* tr_base       = tr.p ? reinterpret_cast<B*>(tr.p + state_values<G> * sizeof(float)) + off
+                            : nullptr;
+    const std::int64_t tr_stride = tr.p ? std::int64_t(tr.stride / sizeof(B)) : 0;
+
+    float u = get(past, c), v = get(past, c + dim), ww = get(past, c + 2 * dim);
+    const float a = get(w, 4 * c), b = get(w, 4 * c + 1);
+    const float cc = get(w, 4 * c + 2), e = get(w, 4 * c + 3);
+    for (int t = 0; t < m; ++t) {
+        const float z              = get(x, (row + t) * dim + c);
+        const float s              = a * u + b * v + cc * ww + e * z;
+        x[(row + t) * dim + c]     = __float2bfloat16_rn(s * sigmoid(s));
+        u                          = v;
+        v                          = ww;
+        ww                         = z;
+        if (tr_base && t + 1 < m) {
+            B* dst          = tr_base + t * tr_stride;
+            dst[c]          = __float2bfloat16_rn(u);
+            dst[c + dim]    = __float2bfloat16_rn(v);
+            dst[c + 2 * dim] = __float2bfloat16_rn(ww);
+        }
+    }
+    past[c]           = __float2bfloat16_rn(u);
+    past[c + dim]     = __float2bfloat16_rn(v);
+    past[c + 2 * dim] = __float2bfloat16_rn(ww);
+}
+
+template <class G>
+__global__ void delta_batched_kernel(Delta d, Weight a_log, Weight dt, DeltaBatch batch) {
+    constexpr int heads = G::heads;
+    const int p = int(blockIdx.z);
+    const int h = int(blockIdx.y), j = 8 * int(blockIdx.x) + int(threadIdx.x) / 32;
+    const int lane = int(threadIdx.x) & 31;
+    const int row  = batch.first[p];
+    const int m    = batch.n[p];
+    const int at   = (h * value + j) * key + lane;
+    float* state   = batch.state[p] + at;
+    const Trail tr = batch.trail[p];
+    float s[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { s[i] = state[i * 32]; }
+    const float neg = -expf(get(a_log, h)), bias = get(dt, h);
+    for (int t = 0; t < m; ++t) {
+        const int th = (row + t) * heads + h;
+        const float a = get(d.decay, th) + bias;
+        float x       = neg * (a > 20.f ? a : log1pf(expf(a)));
+        if constexpr (G::decay_floor != 0.f) { x = fmaxf(x, G::decay_floor); }
+        const float decay = expf(x);
+#pragma unroll
+        for (auto& sv : s) { sv *= decay; }
+#pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int sub = th * 3 + u;
+            float k[4], sq = 0.f, dot = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                k[i] = get(d.k, sub * key + i * 32 + lane);
+                sq += k[i] * k[i];
+                dot += s[i] * k[i];
+            }
+            const float inv   = rsqrtf(warp_sum(sq) + 1e-6f);
+            const float err   = get(d.v, sub * value + j) - warp_sum(dot) * inv;
+            const float scale = sigmoid(get(d.beta, sub)) * err * inv;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { s[i] += scale * k[i]; }
+        }
+        float sq = 0.f, dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float q = get(d.q, th * key + i * 32 + lane);
+            sq += q * q;
+            dot += q * s[i];
+        }
+        const float z = warp_sum(dot) * rsqrtf(key * (warp_sum(sq) + 1e-6f));
+        if (!lane) { d.out[th * value + j] = __float2bfloat16_rn(z); }
+        if (tr.p && t + 1 < m) {
+            auto* kept = reinterpret_cast<float*>(tr.p + t * tr.stride) + at;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { kept[i * 32] = s[i]; }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { state[i * 32] = s[i]; }
+}
+
+template <class G>
+void delta_batch(const Layer& l, Delta d, const DeltaBatch& batch, int total_n,
+                 cudaStream_t stream) {
+    constexpr int heads = G::heads, q = heads * key, k = 3 * q, v = 3 * heads * value;
+    const int conv_blocks = (q + k + v + 255) / 256;
+    conv_qkv_batched_kernel<G><<<dim3(conv_blocks, batch.count), 256, 0, stream>>>(
+        d, l.q_conv, l.k_conv, l.v_conv, batch);
+    delta_batched_kernel<G><<<dim3(value / 8, heads, batch.count), 256, 0, stream>>>(
+        d, l.a_log, l.dt, batch);
+    gate_kernel<G><<<total_n * heads, value, 0, stream>>>(d.out, d.gate, l.o_norm);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
 void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
            cudaStream_t stream) {
     constexpr int heads = G::heads, q = heads * key, k = 3 * q, v = 3 * heads * value;
@@ -1136,5 +1254,9 @@ NINFER_MISTRAL5_KERNELS(Nano)
 NINFER_MISTRAL5_KERNELS(Flash)
 template void delta<NanoHalf>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);
 template void delta<FlashHalf>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);
+template void delta_batch<Nano>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t);
+template void delta_batch<Flash>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t);
+template void delta_batch<NanoHalf>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t);
+template void delta_batch<FlashHalf>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t);
 #undef NINFER_MISTRAL5_KERNELS
 } // namespace ninfer::models::mistral5::kernels

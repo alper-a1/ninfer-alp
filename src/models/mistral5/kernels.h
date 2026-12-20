@@ -154,9 +154,23 @@ struct Trail {
 };
 
 // `workspace` (span_workspace_bytes) serves the calls that run in spans (recurrence.cu).
+inline constexpr int projection_parts = 6, projection_tokens = 16;
+
+struct DeltaBatch {
+    int count = 0;
+    int first[projection_tokens]{};
+    int n[projection_tokens]{};
+    float* state[projection_tokens]{};
+    B* conv[projection_tokens]{};
+    Trail trail[projection_tokens]{};
+};
+
 template <class G>
 void delta(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
            cudaStream_t stream);
+template <class G>
+void delta_batch(const Layer& layer, Delta d, const DeltaBatch& batch, int total_n,
+                 cudaStream_t stream);
 template <class G>
 std::size_t span_workspace_bytes(int n);
 template <class G>
@@ -243,7 +257,6 @@ struct Projection {
     bool fp32 = false;
 };
 
-inline constexpr int projection_parts = 6, projection_tokens = 16;
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
 // The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows

@@ -117,6 +117,8 @@ struct Core {
     static constexpr std::size_t state_stride      = stride_of<G>;
     static constexpr std::size_t half_state_stride = stride_of<HalfG>;
     bool tp_prefill_bf16                           = false;
+    int project_max_n                              = kernels::projection_tokens;
+    int head_max_n                                 = kernels::projection_tokens;
     const Model& model;
     DeviceContext& device;
     Options options;
@@ -446,6 +448,14 @@ struct Core {
           sequences(options.sequences) {
         const char* pbf = std::getenv("NINFER_MISTRAL5_TP_PREFILL_BF16");
         tp_prefill_bf16 = pbf && pbf[0] == '1' && pbf[1] == 0;
+        if (const char* pm = std::getenv("NINFER_MISTRAL5_PROJECT_MAX_N")) {
+            const int v = std::atoi(pm);
+            if (v >= 1 && v <= kernels::projection_tokens) { project_max_n = v; }
+        }
+        if (const char* hm = std::getenv("NINFER_MISTRAL5_HEAD_MAX_N")) {
+            const int v = std::atoi(hm);
+            if (v >= 1 && v <= kernels::projection_tokens) { head_max_n = v; }
+        }
         sealed_kv       = options.kv_form == KvForm::Index;
         context_rows = options.max_context;
         if (sealed_kv) {
@@ -1314,7 +1324,9 @@ struct Core {
 
     void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
                 bool fp32 = false) {
-        if (n <= kernels::projection_tokens && cols % 256 == 0) {
+        const bool is_head = (&w == &model.head || &w == &model.head_tp[0] || &w == &model.head_tp[1]);
+        const int max_n    = is_head ? head_max_n : project_max_n;
+        if (n <= max_n && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, stream);
             return;
@@ -1323,7 +1335,7 @@ struct Core {
             integer_linear(w, x, static_cast<B*>(out), rows, cols, n);
             return;
         }
-        const int band = &w == &model.head ? kHeadRows : rows;
+        const int band = is_head ? kHeadRows : rows;
         for (int first = 0; first < rows; first += band) {
             const int count = std::min(band, rows - first);
             Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
@@ -1357,7 +1369,7 @@ struct Core {
 
     // Several matrices over one input: in one launch for a few tokens.
     void linears(std::span<const kernels::Projection> parts, const B* x, int cols, int n) {
-        if (n <= kernels::projection_tokens) {
+        if (n <= project_max_n) {
             kernels::project(parts.data(), int(parts.size()), x, cols, n, stream);
             return;
         }
@@ -1367,39 +1379,45 @@ struct Core {
     // Linear projection executed on peer rank 1's dense_stream (caller binds rank 1).
     void peer_linear(Peer& peer, const Matrix& w, const B* x, void* out, int rows, int cols, int n,
                      bool fp32 = false) {
-        if (n <= kernels::projection_tokens && cols % 256 == 0) {
+        const bool is_head = (&w == &model.head || &w == &model.head_tp[0] || &w == &model.head_tp[1]);
+        const int max_n    = is_head ? head_max_n : project_max_n;
+        if (n <= max_n && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, peer.dense_stream);
             return;
         }
-        Weight weights = w.data;
-        if (w.encoded()) {
-            auto* dst = static_cast<B*>(peer.dense_words.p);
-            kernels::decode(w, 0, rows, cols, dst, peer.dense_stream);
-            if (fp16) { kernels::to_half(dst, std::int64_t(rows) * cols, peer.dense_stream); }
-            weights = dst;
+        const int band = is_head ? kHeadRows : rows;
+        for (int first = 0; first < rows; first += band) {
+            const int count = std::min(band, rows - first);
+            Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
+            if (w.encoded()) {
+                auto* dst = static_cast<B*>(peer.dense_words.p);
+                kernels::decode(w, first, count, cols, dst, peer.dense_stream);
+                if (fp16) { kernels::to_half(dst, std::int64_t(count) * cols, peer.dense_stream); }
+                weights = dst;
+            }
+            void* dst_out =
+                static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B));
+            if (fp16) {
+                kernels::linear_fp16(weights, w.encoded(), x, dst_out, rows, count, cols, n, fp32,
+                                     peer.dense_products32.p, peer.dense_stream);
+            } else if (!tensor_cores) {
+                kernels::linear_fp32(weights, x, dst_out, rows, count, cols, n, fp32,
+                                     static_cast<float*>(peer.dense_products32.p),
+                                     peer.dense_blas->handle, peer.dense_stream);
+            } else {
+                const float alpha = 1.f, beta = 0.f;
+                check_blas(cublasGemmEx(peer.dense_blas->handle, CUBLAS_OP_T, CUBLAS_OP_N, count, n,
+                                        cols, &alpha, weights, CUDA_R_16BF, cols, x, CUDA_R_16BF,
+                                        cols, &beta, dst_out, fp32 ? CUDA_R_32F : CUDA_R_16BF, rows,
+                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            }
         }
-        if (fp16) {
-            kernels::linear_fp16(weights, w.encoded(), x, out, rows, rows, cols, n, fp32,
-                                 peer.dense_products32.p, peer.dense_stream);
-            return;
-        }
-        if (!tensor_cores) {
-            kernels::linear_fp32(weights, x, out, rows, rows, cols, n, fp32,
-                                 static_cast<float*>(peer.dense_products32.p),
-                                 peer.dense_blas->handle, peer.dense_stream);
-            return;
-        }
-        const float alpha = 1.f, beta = 0.f;
-        check_blas(cublasGemmEx(peer.dense_blas->handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols,
-                                &alpha, weights, CUDA_R_16BF, cols, x, CUDA_R_16BF, cols, &beta,
-                                out, fp32 ? CUDA_R_32F : CUDA_R_16BF, rows, CUBLAS_COMPUTE_32F,
-                                CUBLAS_GEMM_DEFAULT));
     }
 
     void peer_linears(Peer& peer, std::span<const kernels::Projection> parts, const B* x, int cols,
                       int n) {
-        if (n <= kernels::projection_tokens) {
+        if (n <= project_max_n) {
             kernels::project(parts.data(), int(parts.size()), x, cols, n, peer.dense_stream);
             return;
         }
@@ -1799,25 +1817,46 @@ struct Core {
                     pl.a_log  = l.a_log_peer;
                     pl.dt     = l.dt_peer;
                     pl.o_norm = l.o_norm_peer;
-                    each([&](const Part& part, int row, int m, const int*) {
-                        const std::uint32_t sidx = std::uint32_t(part.sequence - sequences.data());
-                        auto& ps                 = peer.seqs[sidx];
-                        auto* pstate             = reinterpret_cast<float*>(
-                            static_cast<std::byte*>(ps.recurrence.p) + l.state * half_state_stride);
-                        auto* pconv = reinterpret_cast<B*>(pstate + kernels::state_values<HalfG>);
-                        kernels::Trail pkept;
-                        if (part.trail.p) {
-                            pkept = {static_cast<std::byte*>(ps.trail.p) +
-                                         l.state * half_state_stride,
-                                     ps.recurrence.bytes};
-                        }
-                        const kernels::Delta prows{
-                            pd.q + row * h_q,         pd.k + row * h_k,       pd.v + row * h_v,
-                            pd.beta + row * h_beta,   pd.decay + row * h_heads,
-                            pd.gate + row * h_out,    pd.out + row * h_out};
-                        kernels::delta<HalfG>(pl, prows, pconv, pstate, pd.out + n * h_heads * value,
-                                              m, pkept, peer.dense_stream);
-                    });
+                    if (n < kernels::span_tokens && int(parts.size()) <= kernels::projection_tokens) {
+                        kernels::DeltaBatch pb{};
+                        each([&](const Part& part, int row, int m, const int*) {
+                            const int idx            = pb.count++;
+                            const std::uint32_t sidx = std::uint32_t(part.sequence - sequences.data());
+                            auto& ps                 = peer.seqs[sidx];
+                            auto* pstate             = reinterpret_cast<float*>(
+                                static_cast<std::byte*>(ps.recurrence.p) + l.state * half_state_stride);
+                            pb.first[idx] = row;
+                            pb.n[idx]     = m;
+                            pb.state[idx] = pstate;
+                            pb.conv[idx]  = reinterpret_cast<B*>(pstate + kernels::state_values<HalfG>);
+                            if (part.trail.p) {
+                                pb.trail[idx] = {static_cast<std::byte*>(ps.trail.p) +
+                                                     l.state * half_state_stride,
+                                                 ps.recurrence.bytes};
+                            }
+                        });
+                        kernels::delta_batch<HalfG>(pl, pd, pb, n, peer.dense_stream);
+                    } else {
+                        each([&](const Part& part, int row, int m, const int*) {
+                            const std::uint32_t sidx = std::uint32_t(part.sequence - sequences.data());
+                            auto& ps                 = peer.seqs[sidx];
+                            auto* pstate             = reinterpret_cast<float*>(
+                                static_cast<std::byte*>(ps.recurrence.p) + l.state * half_state_stride);
+                            auto* pconv = reinterpret_cast<B*>(pstate + kernels::state_values<HalfG>);
+                            kernels::Trail pkept;
+                            if (part.trail.p) {
+                                pkept = {static_cast<std::byte*>(ps.trail.p) +
+                                             l.state * half_state_stride,
+                                         ps.recurrence.bytes};
+                            }
+                            const kernels::Delta prows{
+                                pd.q + row * h_q,         pd.k + row * h_k,       pd.v + row * h_v,
+                                pd.beta + row * h_beta,   pd.decay + row * h_heads,
+                                pd.gate + row * h_out,    pd.out + row * h_out};
+                            kernels::delta<HalfG>(pl, prows, pconv, pstate, pd.out + n * h_heads * value,
+                                                  m, pkept, peer.dense_stream);
+                        });
+                    }
                     void* pout = dense_p2p ? peer.p2p_out.p : dense_exchange->part(1);
                     peer_linear(peer, l.out_peer, pd.out, pout, hidden, h_out, n, use_fp32);
                     if (dense_p2p) {
@@ -1834,22 +1873,41 @@ struct Core {
                 read_ahead({{l.out, hidden, h_out},
                             {l.up, model.dense_tp ? width / 2 : width},
                             {l.down, hidden, model.dense_tp ? width / 2 : width}});
-                each([&](const Part& part, int row, int m, const int*) {
-                    auto* state = reinterpret_cast<float*>(
-                        static_cast<std::byte*>(part.sequence->recurrence.p) +
-                        l.state * half_state_stride);
-                    auto* conv = reinterpret_cast<B*>(state + kernels::state_values<HalfG>);
-                    kernels::Trail kept;
-                    if (part.trail.p) {
-                        kept = {part.trail.p + l.state * half_state_stride, part.trail.stride};
-                    }
-                    const kernels::Delta rows{
-                        d.q + row * h_q,        d.k + row * h_k,        d.v + row * h_v,
-                        d.beta + row * h_beta,  d.decay + row * h_heads, d.gate + row * h_out,
-                        d.out + row * h_out};
-                    kernels::delta<HalfG>(l, rows, conv, state, d.out + n * h_heads * value, m,
-                                          kept, stream);
-                });
+                if (n < kernels::span_tokens && int(parts.size()) <= kernels::projection_tokens) {
+                    kernels::DeltaBatch db{};
+                    each([&](const Part& part, int row, int m, const int*) {
+                        const int idx = db.count++;
+                        auto* state   = reinterpret_cast<float*>(
+                            static_cast<std::byte*>(part.sequence->recurrence.p) +
+                            l.state * half_state_stride);
+                        db.first[idx] = row;
+                        db.n[idx]     = m;
+                        db.state[idx] = state;
+                        db.conv[idx]  = reinterpret_cast<B*>(state + kernels::state_values<HalfG>);
+                        if (part.trail.p) {
+                            db.trail[idx] = {part.trail.p + l.state * half_state_stride,
+                                             part.trail.stride};
+                        }
+                    });
+                    kernels::delta_batch<HalfG>(l, d, db, n, stream);
+                } else {
+                    each([&](const Part& part, int row, int m, const int*) {
+                        auto* state = reinterpret_cast<float*>(
+                            static_cast<std::byte*>(part.sequence->recurrence.p) +
+                            l.state * half_state_stride);
+                        auto* conv = reinterpret_cast<B*>(state + kernels::state_values<HalfG>);
+                        kernels::Trail kept;
+                        if (part.trail.p) {
+                            kept = {part.trail.p + l.state * half_state_stride, part.trail.stride};
+                        }
+                        const kernels::Delta rows{
+                            d.q + row * h_q,        d.k + row * h_k,        d.v + row * h_v,
+                            d.beta + row * h_beta,  d.decay + row * h_heads, d.gate + row * h_out,
+                            d.out + row * h_out};
+                        kernels::delta<HalfG>(l, rows, conv, state, d.out + n * h_heads * value, m,
+                                              kept, stream);
+                    });
+                }
                 if (use_fp32) {
                     auto* y0 = static_cast<float*>(dense_partial_f32.p);
                     linear(l.out, d.out, y0, hidden, h_out, n, true);
