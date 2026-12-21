@@ -3633,8 +3633,7 @@ struct Core {
                 const double hit_pct = 100.0 * static_cast<double>(tg_hits) / static_cast<double>(tg_total);
                 std::fprintf(stderr,
                              "[mistral5 together_graphs] entries=%zu/%zu total=%llu hits=%llu (%.1f%%) "
-                             "captures=%llu cap_rejects=%llu row_splits=%llu non_graph=%llu
-",
+                             "captures=%llu cap_rejects=%llu row_splits=%llu non_graph=%llu\n",
                              together_graphs.size(), kMaxTogetherGraphs,
                              static_cast<unsigned long long>(tg_total),
                              static_cast<unsigned long long>(tg_hits), hit_pct,
