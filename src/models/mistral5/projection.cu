@@ -345,6 +345,12 @@ __device__ __forceinline__ void tc_mma884(float (&c)[8], unsigned, unsigned, uns
 
 __device__ __forceinline__ unsigned bf2_to_fp16x2(unsigned bf2) {
     const float2 f  = pair_of(bf2);
+    const __half2 h = __floats2half2_rn(f.x, f.y);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+
+__device__ __forceinline__ unsigned bf2_to_fp16x2_sat(unsigned bf2) {
+    const float2 f  = pair_of(bf2);
     const float lo  = fminf(fmaxf(f.x, -65504.0f), 65504.0f);
     const float hi  = fminf(fmaxf(f.y, -65504.0f), 65504.0f);
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -510,10 +516,10 @@ __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int
             if (tok < n) {
                 const uint4 v = x_u4[tok * col8 + 32 * c + seg];
                 uint4 h4;
-                h4.x = bf2_to_fp16x2(v.x);
-                h4.y = bf2_to_fp16x2(v.y);
-                h4.z = bf2_to_fp16x2(v.z);
-                h4.w = bf2_to_fp16x2(v.w);
+                h4.x = bf2_to_fp16x2_sat(v.x);
+                h4.y = bf2_to_fp16x2_sat(v.y);
+                h4.z = bf2_to_fp16x2_sat(v.z);
+                h4.w = bf2_to_fp16x2_sat(v.w);
                 *reinterpret_cast<uint4*>(dst + tok * kStride + col) = h4;
             } else {
                 *reinterpret_cast<uint4*>(dst + tok * kStride + col) = make_uint4(0u, 0u, 0u, 0u);

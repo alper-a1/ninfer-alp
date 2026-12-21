@@ -2768,7 +2768,48 @@ std::uint64_t ExpertDelivery::grow_cache() {
     drain();
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
-    return p.grow();
+    const auto grown = p.grow();
+    if (!p.all_resident && p.can_preload_all()) {
+        // Incrementally refill only evicted experts once elastic cache regains full capacity,
+        // restoring the 100%-resident fast-path (async MoE + c=1..4 CUDA Graphs) automatically.
+        ExpertDeliveryStats delta;
+        bool any = false, complete = true;
+        for (std::size_t li = 0; li < p.layers.size(); ++li) {
+            auto& layer    = p.layers[li];
+            auto& free     = p.pool_of(li).free;
+            bool layer_any = false;
+            for (std::size_t e = 0; e < layer.source.experts.size(); ++e) {
+                if (layer.slot_of[e] >= 0) { continue; }
+                if (free.empty()) {
+                    complete = false;
+                    break;
+                }
+                const auto s = free.back();
+                free.pop_back();
+                p.occupy(s, li, std::int32_t(e), false);
+                const auto& blobs = layer.source.experts[e];
+                for (std::size_t b = 0; b < blobs.size(); ++b) {
+                    p.add_piece(p.slot_blob(s, b), blobs[b]);
+                    p.slot_written(s, b, blobs[b].bytes);
+                }
+                p.point_slot(li, std::int32_t(e), s);
+                ++delta.admissions;
+                layer_any = true;
+            }
+            if (layer_any) {
+                p.flush_pieces(delta, p.copies);
+                any = true;
+            }
+        }
+        if (any) {
+            p.upload_tables();
+            p.finish(p.copies);
+            p.set_free();
+            p.counters = p.counters + delta;
+        }
+        if (complete) { p.all_resident = true; }
+    }
+    return grown;
 }
 
 void ExpertDelivery::set_keep_free_bytes(std::uint64_t bytes) {
