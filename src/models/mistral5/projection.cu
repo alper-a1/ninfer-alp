@@ -900,6 +900,9 @@ __device__ __forceinline__ void spin_local_flag(unsigned* local_flag) {
     unsigned long long t0 = clock64();
     unsigned spins        = 0;
     while (*vf == 0U) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __nanosleep(128u);
+#endif
         if ((++spins & 4095U) == 0U) {
             if (clock64() - t0 > 30000000000ULL) {
                 printf("ninfer: mistral5 direct P2P wait timed out\n");
@@ -1105,6 +1108,28 @@ __device__ __forceinline__ float bits_to_float(unsigned short b) {
     return __bfloat162float(__ushort_as_bfloat16(b));
 }
 
+__device__ __forceinline__ void p2p_spin_pause(unsigned ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(ns);
+#else
+    (void)ns;
+#endif
+}
+
+__global__ void p2p_ring2_wait_one_kernel(const std::uint64_t* __restrict__ my_in,
+                                          const unsigned* __restrict__ tag_ptr,
+                                          unsigned call_id) {
+    const unsigned tag15        = (((*tag_ptr) * 256u + call_id) & 0x7fffu) | 0x8000u;
+    const std::uint64_t* my_buf = my_in + std::size_t(call_id & 3u) * kRingStride;
+    const long long t0          = clock64();
+    for (;;) {
+        const std::uint64_t r = *reinterpret_cast<const volatile std::uint64_t*>(my_buf);
+        if (unsigned(r >> 48) == tag15) { break; }
+        if (clock64() - t0 > 4000000000LL) { break; }
+        p2p_spin_pause(512u);
+    }
+}
+
 __global__ void __launch_bounds__(256)
     p2p_ring2_allreduce_fp32_to_bf16_kernel(std::uint64_t* __restrict__ my_in,
                                             std::uint64_t* __restrict__ peer_in,
@@ -1136,6 +1161,7 @@ __global__ void __launch_bounds__(256)
             r = *reinterpret_cast<const volatile std::uint64_t*>(my_buf + e);
             if (unsigned(r >> 48) == tag15) { break; }
             if (clock64() - t0 > 4000000000LL) { break; }
+            p2p_spin_pause(128u);
         }
         *reinterpret_cast<volatile std::uint64_t*>(my_buf + e) = 0ULL;
         const float p0 = bits_to_float(std::uint16_t(r));
@@ -1182,6 +1208,7 @@ __global__ void __launch_bounds__(256)
             r = *reinterpret_cast<const volatile std::uint64_t*>(my_buf + e);
             if (unsigned(r >> 48) == tag15) { break; }
             if (clock64() - t0 > 4000000000LL) { break; }
+            p2p_spin_pause(128u);
         }
         *reinterpret_cast<volatile std::uint64_t*>(my_buf + e) = 0ULL;
         if (j < count) { local_dst[j] = __ushort_as_bfloat16(std::uint16_t(r)); }
@@ -1222,6 +1249,7 @@ void p2p_ring2_bcast_recv_bf16(std::uint64_t* my_in, B* local_dst, int count,
     if (count <= 0) { return; }
     const int triples = (count + 2) / 3;
     const unsigned blocks = unsigned(std::min((triples + 255) / 256, 16));
+    p2p_ring2_wait_one_kernel<<<1, 1, 0, stream>>>(my_in, tag_ptr, call_id);
     p2p_ring2_bcast_recv_bf16_kernel<<<blocks, 256, 0, stream>>>(
         my_in, local_dst, count, tag_ptr, call_id);
     CUDA_CHECK(cudaGetLastError());
