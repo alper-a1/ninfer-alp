@@ -1844,8 +1844,8 @@ struct SequenceCore<Instance>::Impl {
                 gp99 = at_p(0.99);
                 gmax = r.tok_gaps_ms.back();
             }
-            const std::uint64_t d_acc = res.speculative.accepted_draft_tokens;
-            const std::uint64_t d_tot = res.speculative.draft_tokens;
+            const std::uint64_t d_acc = res.speculative.accepted_tokens;
+            const std::uint64_t d_tot = res.speculative.drafted_tokens;
             const double acc_pct      = d_tot > 0 ? (100.0 * double(d_acc) / double(d_tot)) : 0.0;
             const char* reason_str    = "other";
             switch (res.finish_reason) {
