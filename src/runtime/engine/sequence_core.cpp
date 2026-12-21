@@ -330,6 +330,17 @@ struct SequenceCore<Instance>::Impl {
     std::uint32_t fast_lane_skips           = 0;
     std::uint32_t decode_run                = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
+    // Dynamic prefill pacing (--prefill-stall-budget-ms): zero-decoder fast path runs full
+    // prefill_chunk untouched; active-decoder path caps steps to <=2048 (skipping borrow/give_back)
+    // using zero-sync CUDA event GPU timing.
+    std::uint32_t prefill_stall_budget_ms = 0;
+    double prefill_ns_per_tok             = 330000.0; // ~3,000 tok/s prior, refined by live GPU events
+    double last_prefill_step_ns           = 0.0;
+    bool prefill_ev_warm                  = false;
+    bool prefill_ev_pending               = false;
+    std::uint32_t prefill_ev_tokens       = 0;
+    cudaEvent_t prefill_ev_start          = nullptr;
+    cudaEvent_t prefill_ev_end            = nullptr;
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
@@ -485,6 +496,9 @@ struct SequenceCore<Instance>::Impl {
                                                                sizeof(std::int32_t));
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
+        prefill_stall_budget_ms = options.prefill_stall_budget_ms;
+        CUDA_CHECK(cudaEventCreate(&prefill_ev_start));
+        CUDA_CHECK(cudaEventCreate(&prefill_ev_end));
         load_sampling_kernels();
         worker = std::thread([this] {
             const DeviceWaitWatch watched(device, "sequence worker");
@@ -500,6 +514,8 @@ struct SequenceCore<Instance>::Impl {
         }
         queue_cv.notify_all();
         if (worker.joinable()) { worker.join(); }
+        if (prefill_ev_start) { cudaEventDestroy(prefill_ev_start); }
+        if (prefill_ev_end) { cudaEventDestroy(prefill_ev_end); }
     }
 
     [[nodiscard]] std::size_t mask_words() const noexcept { return (std::size_t(domain) + 31) / 32; }
@@ -1347,7 +1363,45 @@ struct SequenceCore<Instance>::Impl {
 
     // One prompt chunk or one decode round; false when there was nothing to run (every active
     // request waits for its grammar mask).
+    void poll_prefill_timing() noexcept {
+        if (!prefill_ev_pending || !prefill_ev_end) { return; }
+        if (cudaEventQuery(prefill_ev_end) != cudaSuccess) { return; }
+        float ms = 0.0F;
+        if (cudaEventElapsedTime(&ms, prefill_ev_start, prefill_ev_end) == cudaSuccess &&
+            ms > 0.0F) {
+            const double elapsed_ns = static_cast<double>(ms) * 1e6;
+            last_prefill_step_ns    = elapsed_ns;
+            if (prefill_ev_tokens >= 128U) {
+                const double sample =
+                    std::clamp(elapsed_ns / static_cast<double>(prefill_ev_tokens), 50000.0,
+                               10000000.0);
+                prefill_ns_per_tok =
+                    prefill_ev_warm ? (0.75 * prefill_ns_per_tok + 0.25 * sample) : sample;
+                prefill_ev_warm = true;
+            }
+        }
+        prefill_ev_pending = false;
+    }
+
+    // Active-decoder paced step size: when decoding == false or stall budget == 0, returns planned
+    // untouched (zero regression on isolated cold prefill). When decoding == true, caps to the
+    // largest 128-aligned step in [256, min(2048, prefill_chunk)] predicted to fit the stall budget.
+    [[nodiscard]] std::uint32_t paced_prefill_tokens(const Request& r, std::uint32_t planned,
+                                                     bool decoding) const noexcept {
+        if (!decoding || prefill_stall_budget_ms == 0 || !plain_prompt(r)) { return planned; }
+        const std::uint32_t max_cap =
+            std::min<std::uint32_t>(2048U, instance.executor->options().prefill_chunk);
+        const std::uint32_t min_cap = std::min<std::uint32_t>(256U, max_cap);
+        const double budget_ns      = static_cast<double>(prefill_stall_budget_ms) * 1e6;
+        const double raw            = std::floor(budget_ns / prefill_ns_per_tok);
+        std::uint32_t cap = static_cast<std::uint32_t>(
+            std::clamp(raw, static_cast<double>(min_cap), static_cast<double>(max_cap)));
+        cap = std::max<std::uint32_t>(min_cap, (cap / 128U) * 128U);
+        return std::min(planned, cap);
+    }
+
     bool step() {
+        poll_prefill_timing();
         std::shared_ptr<Request> prefilling;
         bool decoding = false;
         for (const Slot& slot : slots) {
@@ -1359,10 +1413,10 @@ struct SequenceCore<Instance>::Impl {
                 prefilling = slot.request;
             }
         }
-        if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
+        if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling, decoding))) {
             decode_run = 0;
             try {
-                shared_prefill_step(prefilling);
+                shared_prefill_step(prefilling, decoding);
             } catch (...) { fail(prefilling, std::current_exception()); }
             return true;
         }
@@ -1412,8 +1466,10 @@ struct SequenceCore<Instance>::Impl {
 
     // Total prompt tokens the next prefill turn for `lead` will process, including any co-packed
     // plain prompts when the executor truly batches forward_pieces().
-    [[nodiscard]] std::uint32_t planned_prefill_tokens(const Request& lead) const {
-        const std::uint32_t lead_n = prefill_step_tokens(lead);
+    [[nodiscard]] std::uint32_t planned_prefill_tokens(const Request& lead,
+                                                       bool decoding = false) const {
+        const std::uint32_t lead_n =
+            paced_prefill_tokens(lead, prefill_step_tokens(lead), decoding);
         if (!instance_batches_shared_prefill<Instance>() || !plain_prompt(lead)) {
             return lead_n;
         }
@@ -1442,9 +1498,10 @@ struct SequenceCore<Instance>::Impl {
     // Decode rounds that run before a prefill step while other requests generate: the configured
     // rounds per full chunk, proportionally fewer (at least one) before a shorter step, accounting
     // for total packed tokens when shared_prefill_step() packs multiple sequences.
-    [[nodiscard]] std::uint32_t decode_rounds_before(const Request& r) const {
+    [[nodiscard]] std::uint32_t decode_rounds_before(const Request& r,
+                                                     bool decoding = false) const {
         return prefill_delay(decode_rounds_per_prefill, instance.executor->options().prefill_chunk,
-                             planned_prefill_tokens(r));
+                             planned_prefill_tokens(r, decoding));
     }
 
     void push_events(Request& r, models::qwen3_5::PublishedOutput published,
@@ -1767,9 +1824,16 @@ struct SequenceCore<Instance>::Impl {
         return n;
     }
 
-    void prefill_step(const std::shared_ptr<Request>& request) {
-        const std::optional<std::uint32_t> n = begin_prefill(request);
-        if (n) { feed_prompt(request, *n); }
+    void prefill_step(const std::shared_ptr<Request>& request, bool decoding = false) {
+        const std::optional<std::uint32_t> planned = begin_prefill(request);
+        if (!planned) { return; }
+        const std::uint32_t n = paced_prefill_tokens(*request, *planned, decoding);
+        if (n < *planned) {
+            std::lock_guard lock(stats_mutex);
+            stats.paced_prefill_steps += 1;
+            stats.paced_prefill_deferred_tokens += (*planned - n);
+        }
+        feed_prompt(request, n);
     }
 
     // Runs the request's next `n` prompt tokens alone, then ends the step.
@@ -1797,8 +1861,18 @@ struct SequenceCore<Instance>::Impl {
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
+            poll_prefill_timing();
+            const bool time_this = !prefill_ev_pending && prefill_ev_start && prefill_ev_end;
+            if (time_this) {
+                CUDA_CHECK(cudaEventRecord(prefill_ev_start, executor.head_stream()));
+                prefill_ev_tokens  = n;
+                prefill_ev_pending = true;
+            }
             executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
                              prefill_state_at(r));
+            if (time_this) {
+                CUDA_CHECK(cudaEventRecord(prefill_ev_end, executor.head_stream()));
+            }
             NINFER_CUDA_STAGE("prefill");
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
@@ -1843,10 +1917,10 @@ struct SequenceCore<Instance>::Impl {
     // each first token comes after one pass instead of one pass and its decode rounds a prompt. A
     // step that does not end its prompt may take the room left, at least kMinSharedPiece tokens. A
     // prompt that could start from the prefix a packed prompt is about to store waits for it.
-    void shared_prefill_step(const std::shared_ptr<Request>& lead) {
+    void shared_prefill_step(const std::shared_ptr<Request>& lead, bool decoding = false) {
         auto& executor = *instance.executor;
         if (!instance_batches_shared_prefill<Instance>() || !plain_prompt(*lead)) {
-            prefill_step(lead);
+            prefill_step(lead, decoding);
             return;
         }
         const std::optional<std::uint32_t> lead_n = begin_prefill(lead);
