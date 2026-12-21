@@ -861,6 +861,41 @@ __global__ void combine_local_kernel(const B* __restrict__ products, const float
     }
 }
 
+template <class G>
+__global__ void combine_local_p2p_push_kernel(const B* __restrict__ products,
+                                              const float* __restrict__ weights,
+                                              const int* __restrict__ local_ids,
+                                              float* __restrict__ peer_partial,
+                                              unsigned* local_done, unsigned* peer_flag,
+                                              int routes) {
+    constexpr int latent = G::latent, turns = latent / 256;
+    const int t = int(blockIdx.x);
+    for (int j = 0; j < turns; ++j) {
+        const int i = j * 256 + int(threadIdx.x);
+        float z     = 0.f;
+        for (int k = 0; k < routes; ++k) {
+            const int pair = t * routes + k;
+            if (local_ids[pair] >= 0) {
+                z += weights[pair] * get(products, pair * latent + i);
+            }
+        }
+        peer_partial[t * latent + i] = z;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        if (gridDim.x == 1U) {
+            *reinterpret_cast<volatile unsigned*>(peer_flag) = 1U;
+        } else {
+            const unsigned prev = atomicAdd(local_done, 1U);
+            if (prev + 1U == gridDim.x) {
+                *local_done                                      = 0U;
+                *reinterpret_cast<volatile unsigned*>(peer_flag) = 1U;
+            }
+        }
+    }
+}
+
 template <class G, bool Fp32>
 __global__ void combine_add_norm_kernel(const B* __restrict__ products0,
                                         const float* __restrict__ weights,
@@ -907,6 +942,16 @@ void combine_local(const B* products, const float* weights, const int* local_ids
         combine_local_kernel<G, false><<<n, 256, 0, stream>>>(products, weights, local_ids, partial,
                                                               routes);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+void combine_local_p2p_push(const B* products, const float* weights, const int* local_ids,
+                            void* peer_partial_fp32, unsigned* local_done, unsigned* peer_flag,
+                            int n, int routes, cudaStream_t stream) {
+    combine_local_p2p_push_kernel<G><<<n, 256, 0, stream>>>(
+        products, weights, local_ids, static_cast<float*>(peer_partial_fp32), local_done, peer_flag,
+        routes);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1327,6 +1372,8 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
     template void combine_local<G>(const B*, const float*, const int*, void*, bool, int, int,     \
                                    cudaStream_t);                                                 \
+    template void combine_local_p2p_push<G>(const B*, const float*, const int*, void*, unsigned*, \
+                                            unsigned*, int, int, cudaStream_t);                   \
     template void combine_add_norm<G>(const Layer&, const B*, const float*, const int*,           \
                                       const void*, bool, B*, int, int, cudaStream_t);             \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \

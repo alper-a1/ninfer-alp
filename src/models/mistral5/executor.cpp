@@ -2676,9 +2676,10 @@ struct Core {
                               static_cast<B*>(peer.intermediate.p), raw_prod, peer.workspace.p, n,
                               peer.stream);
             }
-            kernels::combine_local<G>(raw_prod, pwt, mine, peer.p2p_out.p, true, n, routes,
-                                      peer.stream);
-            p2p_send_up(peer, z_b, false);
+            kernels::combine_local_p2p_push<G>(raw_prod, pwt, mine, p2p_r0_recv.p,
+                                               static_cast<unsigned*>(peer.p2p_done.p),
+                                               static_cast<unsigned*>(p2p_r0_flag.p), n, routes,
+                                               peer.stream);
         }
         B* products0 = tmp + n * routes * width;
         if (!delivery) {
@@ -2745,11 +2746,10 @@ struct Core {
                               pd, static_cast<B*>(peer.intermediate.p), raw_prod, peer.workspace.p,
                               n, peer.moe_stream);
             }
-            kernels::combine_local<G>(raw_prod, pwt, mine, peer.moe_z_out.p, true, n, routes,
-                                      peer.moe_stream);
-            kernels::p2p_push(p2p_r0_recv.p, peer.moe_z_out.p, z_b,
-                              static_cast<unsigned*>(peer.p2p_done.p),
-                              static_cast<unsigned*>(p2p_r0_flag.p), peer.moe_stream);
+            kernels::combine_local_p2p_push<G>(raw_prod, pwt, mine, p2p_r0_recv.p,
+                                               static_cast<unsigned*>(peer.p2p_done.p),
+                                               static_cast<unsigned*>(p2p_r0_flag.p), n, routes,
+                                               peer.moe_stream);
         }
         if (!delivery) {
             kernels::expert_products<G>(l, nullptr, int(ranges[0].second),

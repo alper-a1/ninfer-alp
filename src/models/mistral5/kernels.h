@@ -127,6 +127,10 @@ template <class G>
 void combine_local(const B* products, const float* weights, const int* local_ids, void* partial,
                    bool fp32, int n, int routes, cudaStream_t stream);
 template <class G>
+void combine_local_p2p_push(const B* products, const float* weights, const int* local_ids,
+                            void* peer_partial_fp32, unsigned* local_done, unsigned* peer_flag,
+                            int n, int routes, cudaStream_t stream);
+template <class G>
 void combine_add_norm(const Layer& layer, const B* products0, const float* weights,
                       const int* local_ids0, const void* partial1, bool fp32, B* result, int n,
                       int routes, cudaStream_t stream);
