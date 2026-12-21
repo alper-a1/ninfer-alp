@@ -344,8 +344,10 @@ __device__ __forceinline__ void tc_mma884(float (&c)[8], unsigned, unsigned, uns
 #endif
 
 __device__ __forceinline__ unsigned bf2_to_fp16x2(unsigned bf2) {
-    const float2 f = pair_of(bf2);
-    const __half2 h = __floats2half2_rn(f.x, f.y);
+    const float2 f  = pair_of(bf2);
+    const float lo  = fminf(fmaxf(f.x, -65504.0f), 65504.0f);
+    const float hi  = fminf(fmaxf(f.y, -65504.0f), 65504.0f);
+    const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
 }
 
