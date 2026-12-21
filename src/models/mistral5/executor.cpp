@@ -250,8 +250,14 @@ struct Core {
     // The first sequence's decode step (index 0) and verifications of two to kGraphTokens tokens,
     // and each of its draft steps.
     static constexpr std::uint32_t kGraphTokens = 16;
+    static constexpr std::size_t kMaxTogetherGraphs = 256;
     std::vector<DecodeGraphExecutable> graphs, draft_graphs;
     std::unordered_map<std::uint64_t, DecodeGraphExecutable> together_graphs, draft_batch_graphs;
+    std::uint64_t tg_hits        = 0;
+    std::uint64_t tg_captures    = 0;
+    std::uint64_t tg_cap_rejects = 0;
+    std::uint64_t tg_row_splits  = 0;
+    std::uint64_t tg_non_graph   = 0;
     bool graphs_resident = false;
     // Reads a narrow call's weights into the L2 cache beside the kernels before those that take
     // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
@@ -3592,7 +3598,9 @@ struct Core {
                     gkey |= ((sidx << 10) | (w << 5) | toff) << (j * 13);
                 }
                 auto it = together_graphs.find(gkey);
-                if (it == together_graphs.end() && together_graphs.size() < 48) {
+                if (it != together_graphs.end()) {
+                    ++tg_hits;
+                } else if (together_graphs.size() < kMaxTogetherGraphs) {
                     CUDA_CHECK(ninfer::wait_for_stream(stream));
                     DecodeGraphDefinition def;
                     def.capture(stream, [&] {
@@ -3602,6 +3610,9 @@ struct Core {
                     exec.instantiate(def);
                     exec.upload(stream);
                     it = together_graphs.emplace(gkey, std::move(exec)).first;
+                    ++tg_captures;
+                } else {
+                    ++tg_cap_rejects;
                 }
                 if (it != together_graphs.end()) {
                     it->second.launch(stream);
@@ -3609,7 +3620,28 @@ struct Core {
                     run(Parts(parts).first(count), n, limit, n, int(row));
                 }
             } else {
+                if (row > 0) {
+                    ++tg_row_splits;
+                } else {
+                    ++tg_non_graph;
+                }
                 run(Parts(parts).first(count), n, limit, n, int(row));
+            }
+            const std::uint64_t tg_total =
+                tg_hits + tg_captures + tg_cap_rejects + tg_row_splits + tg_non_graph;
+            if (tg_total > 0 && (tg_total % 1000ULL) == 0ULL) {
+                const double hit_pct = 100.0 * static_cast<double>(tg_hits) / static_cast<double>(tg_total);
+                std::fprintf(stderr,
+                             "[mistral5 together_graphs] entries=%zu/%zu total=%llu hits=%llu (%.1f%%) "
+                             "captures=%llu cap_rejects=%llu row_splits=%llu non_graph=%llu
+",
+                             together_graphs.size(), kMaxTogetherGraphs,
+                             static_cast<unsigned long long>(tg_total),
+                             static_cast<unsigned long long>(tg_hits), hit_pct,
+                             static_cast<unsigned long long>(tg_captures),
+                             static_cast<unsigned long long>(tg_cap_rejects),
+                             static_cast<unsigned long long>(tg_row_splits),
+                             static_cast<unsigned long long>(tg_non_graph));
             }
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
@@ -3931,7 +3963,7 @@ void Executor::warm_up() {
                             parts[i] = {&p.sequences[i], int(i), 1, {}};
                             gkey |= ((std::uint64_t(i) << 10) | (1ULL << 5)) << (i * 13U);
                         }
-                        if (p.together_graphs.size() < 48U && !p.together_graphs.contains(gkey)) {
+                        if (p.together_graphs.size() < Run::kMaxTogetherGraphs && !p.together_graphs.contains(gkey)) {
                             p.together_graphs.emplace(gkey, record([&] {
                                 p.run(typename Run::Parts(parts).first(b), int(b), limit, int(b), 0);
                             }));
@@ -3955,7 +3987,7 @@ void Executor::warm_up() {
                             cursor += need;
                             row += int(w);
                         }
-                        if (p.together_graphs.size() < 48U && !p.together_graphs.contains(gkey)) {
+                        if (p.together_graphs.size() < Run::kMaxTogetherGraphs && !p.together_graphs.contains(gkey)) {
                             p.together_graphs.emplace(gkey, record([&] {
                                 p.run(typename Run::Parts(parts).first(b), row, limit, row, 0);
                             }));
