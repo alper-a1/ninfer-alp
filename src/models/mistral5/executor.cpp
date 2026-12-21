@@ -3842,6 +3842,73 @@ void Executor::warm_up() {
             for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
                 p.draft_graphs.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
             }
+            // Pre-capture canonical c=2..4 together_graphs & draft_batch_graphs to avoid
+            // first-request graph-capture latency spikes that trip BatchSpeculationGate.
+            const std::uint32_t max_b = std::min<std::uint32_t>(options().sequences, 4U);
+            if (max_b >= 2U) {
+                for (std::uint32_t i = 0; i < max_b; ++i) {
+                    p.back(p.sequences[i], std::uint32_t(kernels::projection_tokens));
+                }
+                for (std::uint32_t b = 2U; b <= max_b; ++b) {
+                    std::array<typename Run::Part, kernels::projection_tokens> parts{};
+                    std::uint64_t draft_base = std::uint64_t(b) << 24;
+                    for (std::uint32_t i = 0; i < b; ++i) {
+                        parts[i] = {&p.sequences[i], int(i), 1, {}};
+                        draft_base |= std::uint64_t(i & 0xFU) << (i * 4U);
+                    }
+                    for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
+                        const std::uint64_t gkey = draft_base | (std::uint64_t(j & 0xFFU) << 16);
+                        if (p.draft_batch_graphs.size() < 32U && !p.draft_batch_graphs.contains(gkey)) {
+                            p.draft_batch_graphs.emplace(gkey, record([&] {
+                                p.draft_step_batch(typename Run::Parts(parts).first(b), int(b), int(j), limit);
+                            }));
+                        }
+                    }
+                    // Non-verifying w=1 together graph
+                    {
+                        std::uint64_t gkey = std::uint64_t(b) << 56;
+                        for (std::uint32_t i = 0; i < b; ++i) {
+                            p.sequences[i].trail_offset  = 0;
+                            p.sequences[i].round_replays = false;
+                            parts[i] = {&p.sequences[i], int(i), 1, {}};
+                            gkey |= ((std::uint64_t(i) << 10) | (1ULL << 5)) << (i * 13U);
+                        }
+                        if (p.together_graphs.size() < 48U && !p.together_graphs.contains(gkey)) {
+                            p.together_graphs.emplace(gkey, record([&] {
+                                p.run(typename Run::Parts(parts).first(b), int(b), limit, int(b), 0);
+                            }));
+                        }
+                    }
+                    // Equal-width verifying w=2..min(mtp_tokens+1, projection_tokens/b) together graphs
+                    const std::uint32_t max_w = std::min<std::uint32_t>(
+                        options().mtp_tokens + 1U, std::uint32_t(kernels::projection_tokens) / b);
+                    for (std::uint32_t w = 2U; w <= max_w; ++w) {
+                        const std::size_t need = std::size_t(w - 1U);
+                        if (need * b > p.shared_trail_rows) { break; }
+                        std::uint64_t gkey = (std::uint64_t(b) << 56) | (1ULL << 55);
+                        std::size_t cursor = 0;
+                        int row = 0;
+                        for (std::uint32_t i = 0; i < b; ++i) {
+                            p.sequences[i].trail_offset  = cursor;
+                            p.sequences[i].round_replays = false;
+                            parts[i] = {&p.sequences[i], row, int(w), p.trail(i, w)};
+                            gkey |= ((std::uint64_t(i) << 10) | (std::uint64_t(w) << 5) |
+                                     (std::uint64_t(cursor) & 0x1FULL)) << (i * 13U);
+                            cursor += need;
+                            row += int(w);
+                        }
+                        if (p.together_graphs.size() < 48U && !p.together_graphs.contains(gkey)) {
+                            p.together_graphs.emplace(gkey, record([&] {
+                                p.run(typename Run::Parts(parts).first(b), row, limit, row, 0);
+                            }));
+                        }
+                    }
+                }
+                for (std::uint32_t i = 0; i < max_b; ++i) {
+                    p.sequences[i].trail_offset  = 0;
+                    p.sequences[i].round_replays = false;
+                }
+            }
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
         }
         if (!p.delivery) { return; }
