@@ -341,6 +341,11 @@ struct SequenceCore<Instance>::Impl {
     std::uint32_t prefill_ev_tokens       = 0;
     cudaEvent_t prefill_ev_start          = nullptr;
     cudaEvent_t prefill_ev_end            = nullptr;
+    // Wall-clock decode-vs-prefill duty-cycle tracker (Stage B3): active when
+    // prefill_stall_budget_ms > 0 and both decode & prefill are running.
+    double decode_duty_share              = 0.60;
+    double decode_round_ns                = 20000000.0;
+    double decode_burst_ns                = 0.0;
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
@@ -497,6 +502,13 @@ struct SequenceCore<Instance>::Impl {
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         prefill_stall_budget_ms = options.prefill_stall_budget_ms;
+        if (const char* env_share = std::getenv("NINFER_DECODE_DUTY_SHARE")) {
+            char* end = nullptr;
+            const double parsed = std::strtod(env_share, &end);
+            if (end != env_share && parsed >= 0.20 && parsed <= 0.85) {
+                decode_duty_share = parsed;
+            }
+        }
         CUDA_CHECK(cudaEventCreate(&prefill_ev_start));
         CUDA_CHECK(cudaEventCreate(&prefill_ev_end));
         load_sampling_kernels();
@@ -1413,8 +1425,21 @@ struct SequenceCore<Instance>::Impl {
                 prefilling = slot.request;
             }
         }
-        if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling, decoding))) {
-            decode_run = 0;
+        const auto prefill_ready = [&]() -> bool {
+            if (!decoding) { return true; }
+            if (prefill_stall_budget_ms == 0) {
+                return decode_run >= decode_rounds_before(*prefilling, decoding);
+            }
+            if (decode_run == 0) { return false; }
+            const std::uint32_t next_toks = planned_prefill_tokens(*prefilling, decoding);
+            const double pred_prefill_ns  = static_cast<double>(next_toks) * prefill_ns_per_tok;
+            const double ratio            = decode_duty_share / (1.0 - decode_duty_share);
+            const double target_decode_ns = std::min(pred_prefill_ns * ratio, 1500000000.0);
+            return decode_burst_ns >= target_decode_ns;
+        };
+        if (prefilling && prefill_ready()) {
+            decode_run      = 0;
+            decode_burst_ns = 0.0;
             try {
                 shared_prefill_step(prefilling, decoding);
             } catch (...) { fail(prefilling, std::current_exception()); }
@@ -2758,6 +2783,11 @@ struct SequenceCore<Instance>::Impl {
                 tokens += request->generated.size() > before ? request->generated.size() - before : 0;
             }
             batch_gate.observe(decoding, static_cast<std::uint32_t>(tokens), step_seconds);
+        }
+        const double round_ns = step_seconds * 1e9;
+        if (round_ns > 0.0) {
+            decode_round_ns = 0.75 * decode_round_ns + 0.25 * std::clamp(round_ns, 1000000.0, 2000000000.0);
+            decode_burst_ns += round_ns;
         }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
