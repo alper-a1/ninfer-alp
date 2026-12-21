@@ -4082,6 +4082,25 @@ void Executor::reset(std::uint32_t slot, bool keep_pages) {
     });
 }
 
+Executor::TelemetrySnapshot Executor::telemetry_snapshot() const {
+    return (*impl_)([&](const auto& p) {
+        TelemetrySnapshot s{};
+        const std::uint32_t r0 = (!p.delivery || p.delivery->fully_resident()) ? 1U : 0U;
+        const std::uint32_t r1 =
+            (p.peers.size() <= 1 || !p.peers[1].delivery || p.peers[1].delivery->fully_resident())
+                ? 1U
+                : 0U;
+        s.residency_mask = r0 | (r1 << 1);
+        for (const auto& seq : p.sequences) { s.kv_tokens += seq.position; }
+        s.kv_capacity   = std::uint64_t(p.options.sequences) * p.options.max_context;
+        s.tg_hits       = p.tg_hits;
+        s.tg_captures   = p.tg_captures;
+        s.tg_non_graph  = p.tg_non_graph;
+        s.tg_row_splits = p.tg_row_splits;
+        return s;
+    });
+}
+
 std::uint32_t Executor::position(std::uint32_t slot) const {
     return (*impl_)([&](auto& p) { return p.sequences.at(slot).position; });
 }

@@ -114,6 +114,23 @@ struct SequenceCore<Instance>::Request {
     PromptSummary prompt_summary;
     double prepare_seconds = 0.0;
     double vision_seconds  = 0.0;
+    // Per-request telemetry fields (written to NINFER_TRACE_JSONL on finish).
+    double restore_ms            = 0.0;
+    double prefill_gpu_ms        = 0.0;
+    std::uint32_t prefill_chunks = 0;
+    std::uint32_t paced_chunks   = 0;
+    std::uint32_t min_chunk_tok  = UINT32_MAX;
+    std::uint32_t max_chunk_tok  = 0;
+    std::uint32_t decode_rounds  = 0;
+    std::uint32_t active_dec_start = 0;
+    std::uint32_t active_pf_start  = 0;
+    std::uint32_t peak_concurrent  = 0;
+    std::uint32_t res_start        = 0;
+    std::uint64_t kv_tok_start     = 0;
+    std::uint64_t tg_hits_start    = 0;
+    std::uint64_t tg_ng_start      = 0;
+    Clock::time_point last_tok_ts{};
+    std::vector<float> tok_gaps_ms;
     ResolvedRequestOptions options;
     OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;
     GenerationObservationOptions observation;
@@ -344,6 +361,12 @@ struct SequenceCore<Instance>::Impl {
     double decode_duty_share              = 0.35;
     double decode_round_ns                = 20000000.0;
     double decode_burst_ns                = 0.0;
+    std::shared_ptr<Request> prefill_ev_req;
+    // Always-on bounded JSONL trace (NINFER_TRACE_JSONL, rotated at 50 MiB x 4).
+    std::string trace_path;
+    std::FILE* trace_fp            = nullptr;
+    std::uint64_t trace_bytes      = 0;
+    static constexpr std::uint64_t kTraceRotateBytes = 50ULL * 1024ULL * 1024ULL;
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
@@ -509,6 +532,17 @@ struct SequenceCore<Instance>::Impl {
         }
         CUDA_CHECK(cudaEventCreate(&prefill_ev_start));
         CUDA_CHECK(cudaEventCreate(&prefill_ev_end));
+        if (const char* env_trace = std::getenv("NINFER_TRACE_JSONL")) {
+            if (env_trace[0] != '\0') {
+                trace_path = env_trace;
+                trace_fp   = std::fopen(trace_path.c_str(), "ab");
+                if (trace_fp) {
+                    std::fseek(trace_fp, 0, SEEK_END);
+                    const long pos = std::ftell(trace_fp);
+                    trace_bytes    = pos > 0 ? static_cast<std::uint64_t>(pos) : 0ULL;
+                }
+            }
+        }
         load_sampling_kernels();
         worker = std::thread([this] {
             const DeviceWaitWatch watched(device, "sequence worker");
@@ -526,6 +560,7 @@ struct SequenceCore<Instance>::Impl {
         if (worker.joinable()) { worker.join(); }
         if (prefill_ev_start) { cudaEventDestroy(prefill_ev_start); }
         if (prefill_ev_end) { cudaEventDestroy(prefill_ev_end); }
+        if (trace_fp) { std::fclose(trace_fp); trace_fp = nullptr; }
     }
 
     [[nodiscard]] std::size_t mask_words() const noexcept { return (std::size_t(domain) + 31) / 32; }
@@ -1358,6 +1393,21 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         r.prefill_start        = Clock::now();
+        {
+            std::uint32_t dec_n = 0, pf_n = 0;
+            for (const Slot& s : slots) {
+                if (!s.request) { continue; }
+                if (s.request->decoding) { ++dec_n; } else { ++pf_n; }
+            }
+            r.active_dec_start = dec_n;
+            r.active_pf_start  = pf_n;
+            r.peak_concurrent  = dec_n + pf_n;
+            const auto snap    = instance.executor->telemetry_snapshot();
+            r.res_start        = snap.residency_mask;
+            r.kv_tok_start     = snap.kv_tokens;
+            r.tg_hits_start    = snap.tg_hits;
+            r.tg_ng_start      = snap.tg_non_graph;
+        }
         r.progress             = r.prefill_start;
         r.constrained          = r.output.grammar_state() != nullptr;
         if (r.constrained) { schedule_mask(r); } // the first token's, while the prompt prefills
@@ -1407,6 +1457,8 @@ struct SequenceCore<Instance>::Impl {
             ms > 0.0F) {
             const double elapsed_ns = static_cast<double>(ms) * 1e6;
             last_prefill_step_ns    = elapsed_ns;
+            if (prefill_ev_req) { prefill_ev_req->prefill_gpu_ms += static_cast<double>(ms); }
+            prefill_ev_req.reset();
             if (prefill_ev_tokens >= 128U) {
                 const double sample =
                     std::clamp(elapsed_ns / static_cast<double>(prefill_ev_tokens), 50000.0,
@@ -1762,6 +1814,97 @@ struct SequenceCore<Instance>::Impl {
                                      instance.executor->expert_totals());
     }
 
+    void write_trace_line(Request& r, const GenerationResult& res, Clock::time_point now) noexcept {
+        if (!trace_fp) { return; }
+        try {
+            poll_prefill_timing();
+            const auto snap = instance.executor->telemetry_snapshot();
+            const double queue_ms        = seconds(r.submitted, r.admitted) * 1e3;
+            const double prefill_wall_ms = seconds(r.prefill_start, r.prefill_end) * 1e3;
+            const double decode_wall_ms  = seconds(r.prefill_end, r.last_token) * 1e3;
+            const double ttft_ms         = (r.prepare_seconds + seconds(r.submitted, r.first_token)) * 1e3;
+            const double total_ms        = (r.prepare_seconds + seconds(r.submitted, now)) * 1e3;
+            const std::size_t prompt_tok = r.prompt_tokens.size();
+            const std::size_t cached_tok = r.reused;
+            const std::size_t uncached   = prompt_tok > cached_tok ? (prompt_tok - cached_tok) : 0U;
+            const std::size_t out_tok    = res.generated_token_ids.size();
+            const double tg_tok_s        = decode_wall_ms > 1.0 ? (double(out_tok) * 1e3 / decode_wall_ms) : 0.0;
+            const double pp_eff          = ttft_ms > 1.0 ? (double(uncached) * 1e3 / ttft_ms) : 0.0;
+            float gp50 = 0.0F, gp95 = 0.0F, gp99 = 0.0F, gmax = 0.0F;
+            if (!r.tok_gaps_ms.empty()) {
+                std::sort(r.tok_gaps_ms.begin(), r.tok_gaps_ms.end());
+                const auto at_p = [&](double p) {
+                    const std::size_t idx = std::min<std::size_t>(
+                        r.tok_gaps_ms.size() - 1,
+                        static_cast<std::size_t>(p * static_cast<double>(r.tok_gaps_ms.size() - 1)));
+                    return r.tok_gaps_ms[idx];
+                };
+                gp50 = at_p(0.50);
+                gp95 = at_p(0.95);
+                gp99 = at_p(0.99);
+                gmax = r.tok_gaps_ms.back();
+            }
+            const std::uint64_t d_acc = res.speculative.accepted_draft_tokens;
+            const std::uint64_t d_tot = res.speculative.draft_tokens;
+            const double acc_pct      = d_tot > 0 ? (100.0 * double(d_acc) / double(d_tot)) : 0.0;
+            const char* reason_str    = "other";
+            switch (res.finish_reason) {
+                case FinishReason::StopToken: reason_str = "stop"; break;
+                case FinishReason::StopString: reason_str = "stop_str"; break;
+                case FinishReason::OutputLimit: reason_str = "length"; break;
+                case FinishReason::Cancelled: reason_str = "cancelled"; break;
+                case FinishReason::ContextCapacity: reason_str = "context_capacity"; break;
+                default: break;
+            }
+            const auto wall_now = std::chrono::system_clock::now();
+            const std::time_t tt = std::chrono::system_clock::to_time_t(wall_now);
+            std::tm tm_utc{};
+            gmtime_r(&tt, &tm_utc);
+            char ts_buf[32];
+            std::strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+            const std::uint32_t min_ch = r.min_chunk_tok == UINT32_MAX ? 0U : r.min_chunk_tok;
+            char line[1024];
+            const int len = std::snprintf(
+                line, sizeof(line),
+                "{\"ts\":\"%s\",\"id\":%llu,\"reason\":\"%s\",\"prompt\":%zu,\"cached\":%zu,\"uncached\":%zu,"
+                "\"out\":%zu,\"tools\":%zu,\"queue_ms\":%.1f,\"restore_ms\":%.1f,\"pf_wall_ms\":%.1f,"
+                "\"pf_gpu_ms\":%.1f,\"dec_wall_ms\":%.1f,\"ttft_ms\":%.1f,\"total_ms\":%.1f,"
+                "\"tg\":%.1f,\"pp_eff\":%.1f,\"pf_chunks\":%u,\"paced_chunks\":%u,\"min_ch\":%u,\"max_ch\":%u,"
+                "\"dec_rounds\":%u,\"acc_pct\":%.1f,\"d_acc\":%llu,\"d_tot\":%llu,"
+                "\"gap_p50\":%.1f,\"gap_p95\":%.1f,\"gap_p99\":%.1f,\"gap_max\":%.1f,"
+                "\"dec_start\":%u,\"pf_start\":%u,\"peak_conc\":%u,"
+                "\"kv_start\":%llu,\"kv_end\":%llu,\"kv_cap\":%llu,"
+                "\"res_start\":%u,\"res_end\":%u,\"tg_hits\":%llu,\"tg_ng\":%llu}\n",
+                ts_buf, static_cast<unsigned long long>(r.id), reason_str, prompt_tok, cached_tok, uncached,
+                out_tok, res.tool_calls.size(), queue_ms, r.restore_ms, prefill_wall_ms,
+                r.prefill_gpu_ms, decode_wall_ms, ttft_ms, total_ms,
+                tg_tok_s, pp_eff, r.prefill_chunks, r.paced_chunks, min_ch, r.max_chunk_tok,
+                r.decode_rounds, acc_pct, static_cast<unsigned long long>(d_acc), static_cast<unsigned long long>(d_tot),
+                gp50, gp95, gp99, gmax,
+                r.active_dec_start, r.active_pf_start, r.peak_concurrent,
+                static_cast<unsigned long long>(r.kv_tok_start), static_cast<unsigned long long>(snap.kv_tokens),
+                static_cast<unsigned long long>(snap.kv_capacity),
+                r.res_start, snap.residency_mask,
+                static_cast<unsigned long long>(snap.tg_hits - r.tg_hits_start),
+                static_cast<unsigned long long>(snap.tg_non_graph - r.tg_ng_start));
+            if (len > 0 && static_cast<std::size_t>(len) < sizeof(line)) {
+                std::fwrite(line, 1, static_cast<std::size_t>(len), trace_fp);
+                std::fflush(trace_fp);
+                trace_bytes += static_cast<std::uint64_t>(len);
+                if (trace_bytes >= kTraceRotateBytes) {
+                    std::fclose(trace_fp);
+                    for (int i = 3; i >= 1; --i) {
+                        std::rename((trace_path + "." + std::to_string(i)).c_str(),
+                                    (trace_path + "." + std::to_string(i + 1)).c_str());
+                    }
+                    std::rename(trace_path.c_str(), (trace_path + ".1").c_str());
+                    trace_fp    = std::fopen(trace_path.c_str(), "ab");
+                    trace_bytes = 0;
+                }
+            }
+        } catch (...) {}
+    }
+
     void finish(const std::shared_ptr<Request>& request, FinishReason reason) {
         save_expert_profile();
         Request& r = *request;
@@ -1812,6 +1955,7 @@ struct SequenceCore<Instance>::Impl {
             result.slot           = static_cast<std::int32_t>(r.slot);
             result.session_digest = session_digest(held.fed);
         }
+        write_trace_line(r, result, now);
         complete(request, std::move(result));
     }
 
@@ -1877,7 +2021,11 @@ struct SequenceCore<Instance>::Impl {
         const std::optional<std::uint32_t> planned = begin_prefill(request);
         if (!planned) { return; }
         const std::uint32_t n = paced_prefill_tokens(*request, *planned, decoding);
+        request->prefill_chunks += 1;
+        request->min_chunk_tok   = std::min(request->min_chunk_tok, n);
+        request->max_chunk_tok   = std::max(request->max_chunk_tok, n);
         if (n < *planned) {
+            request->paced_chunks += 1;
             std::lock_guard lock(stats_mutex);
             stats.paced_prefill_steps += 1;
             stats.paced_prefill_deferred_tokens += (*planned - n);
@@ -1915,6 +2063,7 @@ struct SequenceCore<Instance>::Impl {
             if (time_this) {
                 CUDA_CHECK(cudaEventRecord(prefill_ev_start, executor.head_stream()));
                 prefill_ev_tokens  = n;
+                prefill_ev_req     = request;
                 prefill_ev_pending = true;
             }
             executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
@@ -2818,6 +2967,25 @@ struct SequenceCore<Instance>::Impl {
             } else {
                 // Round 1's wall time includes the async prefill chunk finishing on the stream.
                 decode_burst_ns += decode_round_ns;
+            }
+        }
+        {
+            const auto tok_now = Clock::now();
+            std::uint32_t active_n = 0;
+            for (const Slot& s : slots) {
+                if (s.request) { ++active_n; }
+            }
+            for (const Slot& s : slots) {
+                if (!s.request) { continue; }
+                s.request->peak_concurrent = std::max(s.request->peak_concurrent, active_n);
+                if (s.request->decoding) {
+                    s.request->decode_rounds += 1;
+                    if (s.request->last_tok_ts != Clock::time_point{}) {
+                        const float gap_ms = static_cast<float>(seconds(s.request->last_tok_ts, tok_now) * 1e3);
+                        s.request->tok_gaps_ms.push_back(gap_ms);
+                    }
+                    s.request->last_tok_ts = tok_now;
+                }
             }
         }
         std::lock_guard lock(stats_mutex);

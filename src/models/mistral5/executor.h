@@ -132,6 +132,17 @@ public:
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    struct TelemetrySnapshot {
+        std::uint32_t residency_mask = 0; // bit 0 = rank 0 fully resident, bit 1 = rank 1 fully resident
+        std::uint64_t kv_tokens      = 0;
+        std::uint64_t kv_capacity    = 0;
+        std::uint64_t tg_hits        = 0;
+        std::uint64_t tg_captures    = 0;
+        std::uint64_t tg_non_graph   = 0;
+        std::uint64_t tg_row_splits  = 0;
+    };
+    [[nodiscard]] TelemetrySnapshot telemetry_snapshot() const;
+
     std::uint32_t position(std::uint32_t sequence) const;
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
                  std::uint32_t state_at = 0);
