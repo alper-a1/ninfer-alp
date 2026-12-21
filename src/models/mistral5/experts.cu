@@ -560,7 +560,7 @@ __global__ void __launch_bounds__(128)
 // and 16 blocks of a down product's at a time took 283 ms on the 3090. The CPU's rows (cpu_rows.h)
 // are these bit for bit: every weight is exact, and each sum one fused operation a column.
 template <int K, int N, bool Up>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y, int routes) {
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = 32, kTogether = 2;
@@ -569,7 +569,13 @@ __global__ void __launch_bounds__(128)
     constexpr int kWords = kAhead * kBlock / 8, kRowPitch = 144, kLoads = (8 * kWords + 31) / 32;
     static_assert(kSteps % kAhead == 0 && N % kTile == 0 && kAhead * kBlock % 8 == 0 &&
                   kStride % 8 == 0 && kWords * 8 <= kRowPitch);
-    __shared__ __align__(16) B xs[kTogether][K];
+    // Single-pair (now == 1, 75%+ of active experts) stages pre-widened FP32 inputs in the exact
+    // same SMEM footprint as 2x BF16 (0 extra SMEM!), eliminating per-row BF16->FP32 unpacks.
+    union XsBuf {
+        float f1[K];
+        B b2[kTogether][K];
+    };
+    __shared__ __align__(16) XsBuf xs;
     __shared__ __align__(16) unsigned char staged[4][8 * kRowPitch];
     __shared__ int list[grouped_pairs], members;
     const int tid = threadIdx.x, pair = blockIdx.y, pairs = int(gridDim.y), e = ids[pair];
@@ -594,7 +600,6 @@ __global__ void __launch_bounds__(128)
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
     w += std::int64_t(row - own) * kStride; // the warp's first row
-    // A lane's words of the warp's kAhead blocks: word t = 32 j + lane of the rows' 8 kWords.
     int source[kLoads], target[kLoads];
 #pragma unroll
     for (int j = 0; j < kLoads; ++j) {
@@ -608,7 +613,7 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
         for (int j = 0; j < kLoads; ++j) {
             if (source[j] >= 0) {
-                next[j] = *reinterpret_cast<const uint2*>(w + source[j] + first * kBlock);
+                next[j] = __ldcs(reinterpret_cast<const uint2*>(w + source[j] + first * kBlock));
             }
         }
     };
@@ -621,41 +626,92 @@ __global__ void __launch_bounds__(128)
     fetch(0);
     for (int done = 0; done < members; done += kTogether) {
         const int now = min(kTogether, members - done);
-        for (int g = 0; g < now; ++g) {
-            const int p      = list[done + g];
+        if (now == 1) {
+            const int p      = list[done];
             const auto* from = reinterpret_cast<const uint4*>(x + std::int64_t(Up ? p / routes : p) * K);
-            for (int i = tid; i < K / 8; i += 128) { reinterpret_cast<uint4*>(xs[g])[i] = from[i]; }
-        }
-        __syncthreads();
-        float acc[kTogether] = {};
-        for (int first = 0; first < kSteps; first += kAhead) {
-            stash();
-            __syncwarp();
-            // The next blocks: this pass's, else the next pairs' first ones.
-            if (first + kAhead < kSteps) {
-                fetch(first + kAhead);
-            } else if (done + kTogether < members) {
-                fetch(0);
+            for (int i = tid; i < K / 8; i += 128) {
+                const uint4 v   = from[i];
+                const float2 a0 = pair_of(v.x), a1 = pair_of(v.y);
+                const float2 a2 = pair_of(v.z), a3 = pair_of(v.w);
+                reinterpret_cast<float4*>(xs.f1)[2 * i]     = make_float4(a0.x, a0.y, a1.x, a1.y);
+                reinterpret_cast<float4*>(xs.f1)[2 * i + 1] = make_float4(a2.x, a2.y, a3.x, a3.y);
             }
-            const unsigned char* mine = tile + own * kRowPitch;
+            __syncthreads();
+            float acc = 0.0f;
+            for (int first = 0; first < kSteps; first += kAhead) {
+                stash();
+                __syncwarp();
+                if (first + kAhead < kSteps) {
+                    fetch(first + kAhead);
+                } else if (done + kTogether < members) {
+                    fetch(0);
+                }
+                const unsigned char* mine = tile + own * kRowPitch;
 #pragma unroll
-            for (int i = 0; i < kAhead; ++i) {
-                const int at         = i * kBlock + 1 + 4 * quarter;
-                const unsigned low   = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
-                const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
-                const unsigned codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
-                const float s        = block_scale(mine[i * kBlock]);
-                float blk_sum[kTogether] = {};
+                for (int i = 0; i < kAhead; ++i) {
+                    const int at         = i * kBlock + 1 + 4 * quarter;
+                    const unsigned low   = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
+                    const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
+                    const unsigned codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
+                    const float s        = block_scale(mine[i * kBlock]);
+                    float blk_sum        = 0.0f;
 #pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    unsigned a, b;
-                    codes_bf16(codes, 4 * half, a, b);
-                    const float2 p = pair_of(a), q = pair_of(b);
+                    for (int half = 0; half < 2; ++half) {
+                        unsigned a, b;
+                        codes_bf16(codes, 4 * half, a, b);
+                        const float2 p = pair_of(a), q = pair_of(b);
+                        const float4 c = *reinterpret_cast<const float4*>(
+                            &xs.f1[(first + i) * kCols + 16 * half + 4 * quarter]);
+                        float t = __fmaf_rn(p.x, c.x, blk_sum);
+                        t       = __fmaf_rn(p.y, c.y, t);
+                        t       = __fmaf_rn(q.x, c.z, t);
+                        blk_sum = __fmaf_rn(q.y, c.w, t);
+                    }
+                    acc = __fmaf_rn(s, blk_sum, acc);
+                }
+                __syncwarp();
+            }
+            float sum = acc;
+            sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+            sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+            if (!quarter) {
+                y[std::int64_t(list[done]) * N + row] =
+                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+            }
+        } else {
+            for (int g = 0; g < kTogether; ++g) {
+                const int p      = list[done + g];
+                const auto* from = reinterpret_cast<const uint4*>(x + std::int64_t(Up ? p / routes : p) * K);
+                for (int i = tid; i < K / 8; i += 128) { reinterpret_cast<uint4*>(xs.b2[g])[i] = from[i]; }
+            }
+            __syncthreads();
+            float acc[kTogether] = {};
+            for (int first = 0; first < kSteps; first += kAhead) {
+                stash();
+                __syncwarp();
+                if (first + kAhead < kSteps) {
+                    fetch(first + kAhead);
+                } else if (done + kTogether < members) {
+                    fetch(0);
+                }
+                const unsigned char* mine = tile + own * kRowPitch;
 #pragma unroll
-                    for (int g = 0; g < kTogether; ++g) {
-                        if (g < now) {
+                for (int i = 0; i < kAhead; ++i) {
+                    const int at         = i * kBlock + 1 + 4 * quarter;
+                    const unsigned low   = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
+                    const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
+                    const unsigned codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
+                    const float s        = block_scale(mine[i * kBlock]);
+                    float blk_sum[kTogether] = {};
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        unsigned a, b;
+                        codes_bf16(codes, 4 * half, a, b);
+                        const float2 p = pair_of(a), q = pair_of(b);
+#pragma unroll
+                        for (int g = 0; g < kTogether; ++g) {
                             const uint2 in = *reinterpret_cast<const uint2*>(
-                                &xs[g][(first + i) * kCols + 16 * half + 4 * quarter]);
+                                &xs.b2[g][(first + i) * kCols + 16 * half + 4 * quarter]);
                             const float2 c = pair_of(in.x), d = pair_of(in.y);
                             float t = __fmaf_rn(p.x, c.x, blk_sum[g]);
                             t       = __fmaf_rn(p.y, c.y, t);
@@ -663,22 +719,22 @@ __global__ void __launch_bounds__(128)
                             blk_sum[g] = __fmaf_rn(q.y, d.y, t);
                         }
                     }
-                }
 #pragma unroll
-                for (int g = 0; g < kTogether; ++g) {
-                    if (g < now) { acc[g] = __fmaf_rn(s, blk_sum[g], acc[g]); }
+                    for (int g = 0; g < kTogether; ++g) {
+                        acc[g] = __fmaf_rn(s, blk_sum[g], acc[g]);
+                    }
                 }
+                __syncwarp();
             }
-            __syncwarp(); // the next blocks replace these
-        }
 #pragma unroll
-        for (int g = 0; g < kTogether; ++g) {
-            float sum = acc[g];
-            sum += __shfl_xor_sync(0xffffffffU, sum, 1);
-            sum += __shfl_xor_sync(0xffffffffU, sum, 2);
-            if (g < now && !quarter) {
-                y[std::int64_t(list[done + g]) * N + row] =
-                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+            for (int g = 0; g < kTogether; ++g) {
+                float sum = acc[g];
+                sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+                sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+                if (!quarter) {
+                    y[std::int64_t(list[done + g]) * N + row] =
+                        __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+                }
             }
         }
         __syncthreads(); // the next pairs' inputs replace these
