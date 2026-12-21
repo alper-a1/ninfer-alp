@@ -327,6 +327,315 @@ __device__ __forceinline__ void project_rows_chunked(const Projection& part, int
     }
 }
 
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+__device__ __forceinline__ void tc_mma884(float (&c)[8], unsigned a0, unsigned a1,
+                                          unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
+                   "+f"(c[6]), "+f"(c[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+#else
+__device__ __forceinline__ void tc_mma884(float (&c)[8], unsigned, unsigned, unsigned, unsigned) {
+    (void)c;
+}
+#endif
+
+__device__ __forceinline__ unsigned bf2_to_fp16x2(unsigned bf2) {
+    const float2 f = pair_of(bf2);
+    const __half2 h = __floats2half2_rn(f.x, f.y);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+
+// Lightweight 8-row coalesced weight holder for Volta Tensor Core projection (single-register-copy,
+// reused for c+1 prefetch right before the mma884 loop once c is unpacked into warp-private SMEM).
+template <Form F>
+struct TcWeights8;
+
+template <>
+struct TcWeights8<Form::Words> {
+    uint4 w[8];
+    __device__ __forceinline__ void load(const unsigned char* base, const unsigned char*,
+                                         int first, int rows, int cols, int c, int lane) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int sr = (first + r < rows) ? r : 0;
+            w[r] = *reinterpret_cast<const uint4*>(
+                base + std::int64_t(sr) * cols * 2 + 512 * c + 16 * lane);
+        }
+    }
+    __device__ __forceinline__ void unpack_to_smem(__half* dst, int stride, int lane) const {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            uint4 h4;
+            h4.x = bf2_to_fp16x2(w[r].x);
+            h4.y = bf2_to_fp16x2(w[r].y);
+            h4.z = bf2_to_fp16x2(w[r].z);
+            h4.w = bf2_to_fp16x2(w[r].w);
+            *reinterpret_cast<uint4*>(dst + r * stride + 8 * lane) = h4;
+        }
+    }
+};
+
+template <>
+struct TcWeights8<Form::Mxfp8> {
+    uint2 codes[8];
+    unsigned scale[8];
+    __device__ __forceinline__ void load(const unsigned char* base, const unsigned char* scales,
+                                         int first, int rows, int cols, int c, int lane) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int gr = first + r < rows ? (first + r) : first;
+            const int sr = gr - first;
+            codes[r] = *reinterpret_cast<const uint2*>(
+                base + std::int64_t(sr) * cols + kChunk * c + 8 * lane);
+            scale[r] = scales[std::int64_t(gr) * (cols / 32) + (kChunk / 32) * c + (lane >> 2)];
+        }
+    }
+    __device__ __forceinline__ void unpack_to_smem(__half* dst, int stride, int lane) const {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const __half2 sc = __float2half2_rn(__uint_as_float((scale[r] + 8u) << 23));
+            const __half2 h0 = __hmul2(ops::kv_cache_fp8_code2_to_half2_x2m8(codes[r].x), sc);
+            const __half2 h1 = __hmul2(ops::kv_cache_fp8_code2_to_half2_x2m8(codes[r].x >> 16), sc);
+            const __half2 h2 = __hmul2(ops::kv_cache_fp8_code2_to_half2_x2m8(codes[r].y), sc);
+            const __half2 h3 = __hmul2(ops::kv_cache_fp8_code2_to_half2_x2m8(codes[r].y >> 16), sc);
+            uint4 h4;
+            h4.x = *reinterpret_cast<const unsigned*>(&h0);
+            h4.y = *reinterpret_cast<const unsigned*>(&h1);
+            h4.z = *reinterpret_cast<const unsigned*>(&h2);
+            h4.w = *reinterpret_cast<const unsigned*>(&h3);
+            *reinterpret_cast<uint4*>(dst + r * stride + 8 * lane) = h4;
+        }
+    }
+};
+
+template <>
+struct TcWeights8<Form::Coded> {
+    uint2 low[8];
+    unsigned codes[8];
+    uint4 tail[8];
+    __device__ __forceinline__ void load(const unsigned char* base, const unsigned char*,
+                                         int first, int rows, int cols, int c, int lane) {
+        constexpr std::int64_t bytes = ops::detail::kCodedBytes<kChunk>;
+        const int chunks = cols / kChunk;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int sr  = (first + r < rows) ? r : 0;
+            const auto* p = base + (std::int64_t(sr) * chunks + c) * bytes;
+            low[r]        = *reinterpret_cast<const uint2*>(p + 8 * lane);
+            codes[r]      = *reinterpret_cast<const unsigned*>(p + kChunk + 4 * lane);
+            tail[r]       = *reinterpret_cast<const uint4*>(p + kChunk / 2 * 3);
+        }
+    }
+    __device__ __forceinline__ void unpack_to_smem(__half* dst, int stride, int lane) const {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            uint4 out = ops::detail::coded_words(low[r].x, low[r].y, codes[r],
+                                                 ops::detail::coded_base4(tail[r]));
+            const int nex = ops::detail::coded_exceptions(tail[r]);
+            if (nex > 0) {
+                for (int k = 0; k < nex; ++k) {
+                    const unsigned record = ops::detail::coded_exception(tail[r], k);
+                    const int index       = int(record & 511u) - 8 * lane;
+                    if (index < 0 || index >= 8) { continue; }
+                    unsigned& word  = index < 4 ? (index < 2 ? out.x : out.y) : (index < 6 ? out.z : out.w);
+                    const int shift = index & 1 ? 24 : 8;
+                    word            = (word & ~(0x7fu << shift)) | (record >> 9) << shift;
+                }
+            }
+            uint4 h4;
+            h4.x = bf2_to_fp16x2(out.x);
+            h4.y = bf2_to_fp16x2(out.y);
+            h4.z = bf2_to_fp16x2(out.z);
+            h4.w = bf2_to_fp16x2(out.w);
+            *reinterpret_cast<uint4*>(dst + r * stride + 8 * lane) = h4;
+        }
+    }
+};
+
+template <int N, Form F>
+__device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int first,
+                                                     const B* __restrict__ x, int cols, int n) {
+    constexpr int kStride = kChunk + 8; // 264 halves = 528B (16B-aligned, bank-conflict-free)
+    constexpr int kGroups = N / 8;
+
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h    = lane >> 4;
+    const int q    = (lane >> 2) & 3;
+    const int m_r  = (lane & 3) + 4 * h;
+    const int n_c  = (lane & 3) + 4 * h;
+
+    const int chunks = cols / kChunk;
+    const std::int64_t row_bytes = F == Form::Coded ? chunks * ops::detail::kCodedBytes<kChunk>
+                                   : F == Form::Mxfp8 ? std::int64_t(cols)
+                                                      : std::int64_t(cols) * 2;
+    const auto* w_base   = static_cast<const unsigned char*>(part.weights.data) + first * row_bytes;
+    const auto* w_scales = static_cast<const unsigned char*>(part.weights.scales);
+    const auto* x_u4     = reinterpret_cast<const uint4*>(x);
+    const int col8       = cols / 8;
+
+    extern __shared__ __half smem_raw[];
+    __half* stage_x0 = smem_raw;
+    __half* stage_x1 = smem_raw + N * kStride;
+    __half* my_sw    = smem_raw + 2 * N * kStride + warp * (8 * kStride);
+
+    auto load_x = [&](int buf, int c) {
+        if (c >= chunks) { return; }
+        __half* dst = (buf == 0) ? stage_x0 : stage_x1;
+        const int total = N * 32;
+        for (int idx = tid; idx < total; idx += 128) {
+            const int tok = idx >> 5;
+            const int seg = idx & 31;
+            if (tok < n) {
+                const uint4 v = x_u4[tok * col8 + 32 * c + seg];
+                uint4 h4;
+                h4.x = bf2_to_fp16x2(v.x);
+                h4.y = bf2_to_fp16x2(v.y);
+                h4.z = bf2_to_fp16x2(v.z);
+                h4.w = bf2_to_fp16x2(v.w);
+                *reinterpret_cast<uint4*>(dst + tok * kStride + seg * 8) = h4;
+            } else {
+                *reinterpret_cast<uint4*>(dst + tok * kStride + seg * 8) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+
+    float acc[kGroups][8];
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { acc[g][i] = 0.0f; }
+    }
+
+    TcWeights8<F> w_cur{};
+    w_cur.load(w_base, w_scales, first, part.rows, cols, 0, lane);
+    load_x(0, 0);
+    __syncthreads();
+
+    for (int c = 0; c < chunks; ++c) {
+        const int cur = c & 1, nxt = cur ^ 1;
+        // 1. Unpack current chunk into warp-private SMEM (w_cur is dead right after!)
+        w_cur.unpack_to_smem(my_sw, kStride, lane);
+        __syncwarp();
+        // 2. Immediately prefetch c+1 weights & activations BEFORE Tensor Core loop!
+        load_x(nxt, c + 1);
+        if (c + 1 < chunks) {
+            w_cur.load(w_base, w_scales, first, part.rows, cols, c + 1, lane);
+        }
+
+        // 3. Tensor Core loop overlaps 100% with c+1 HBM2 loads!
+        const __half* sx = ((cur == 0) ? stage_x0 : stage_x1) + n_c * kStride;
+        const __half* sw = my_sw + m_r * kStride;
+#pragma unroll
+        for (int k0 = 0; k0 < kChunk; k0 += 16) {
+            const uint2 av = *reinterpret_cast<const uint2*>(sw + k0 + 4 * q);
+#pragma unroll
+            for (int g = 0; g < kGroups; ++g) {
+                if (g * 8 >= n) { break; }
+                const uint2 bv = *reinterpret_cast<const uint2*>(sx + g * 8 * kStride + k0 + 4 * q);
+                tc_mma884(acc[g], av.x, av.y, bv.x, bv.y);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float v = acc[g][i];
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            if ((lane & 12) == 0) {
+                const int tok = g * 8 + (i & 4) + (lane & 2) + (i & 1);
+                const int r   = first + (lane & 1) + (i & 2) + 4 * h;
+                if (tok < n && r < part.rows) {
+                    const std::int64_t at = std::int64_t(tok) * part.rows + r;
+                    if (part.fp32) {
+                        static_cast<float*>(part.out)[at] = v;
+                    } else {
+                        static_cast<B*>(part.out)[at] = __float2bfloat16_rn(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int N, Form F>
+__global__ void __launch_bounds__(128, 3)
+    project_tc_sm70_form_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
+    constexpr int kRows = 32;
+    int tile = blockIdx.x, which = 0;
+    while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
+        tile -= (parts.at[which++].rows + kRows - 1) / kRows;
+    }
+    const Projection& part = parts.at[which];
+    const int first        = tile * kRows + (int(threadIdx.x) >> 5) * 8;
+    project_rows_tc_sm70<N, F>(part, first, x, cols, n);
+}
+
+template <int N, bool Mxfp8>
+__global__ void __launch_bounds__(128, 2)
+    project_tc_sm70_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
+    constexpr int kRows = 32;
+    int tile = blockIdx.x, which = 0;
+    while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
+        tile -= (parts.at[which++].rows + kRows - 1) / kRows;
+    }
+    const Projection& part = parts.at[which];
+    const int first        = tile * kRows + (int(threadIdx.x) >> 5) * 8;
+    if (part.weights.coded) {
+        project_rows_tc_sm70<N, Form::Coded>(part, first, x, cols, n);
+    } else if (Mxfp8 && part.weights.scales) {
+        project_rows_tc_sm70<N, Form::Mxfp8>(part, first, x, cols, n);
+    } else {
+        project_rows_tc_sm70<N, Form::Words>(part, first, x, cols, n);
+    }
+}
+
+template <int N, bool Mxfp8>
+void launch_tc_sm70(const Parts& parts, const B* x, int cols, int n, cudaStream_t stream) {
+    int blocks = 0;
+    for (int i = 0; i < parts.count; ++i) { blocks += (parts.at[i].rows + 31) / 32; }
+    constexpr std::size_t smem = (2 * N + 32) * (kChunk + 8) * sizeof(__half);
+    static const bool configured = [] {
+        auto set_carve = [](const void* fn) {
+            cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+        };
+        set_carve(reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Coded>));
+        set_carve(reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Mxfp8>));
+        set_carve(reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Words>));
+        set_carve(reinterpret_cast<const void*>(project_tc_sm70_kernel<N, Mxfp8>));
+        return true;
+    }();
+    (void)configured;
+    bool all_coded = true, all_mxfp8 = Mxfp8, all_words = true;
+    for (int i = 0; i < parts.count; ++i) {
+        const bool is_c = parts.at[i].weights.coded;
+        const bool is_m = Mxfp8 && !is_c && parts.at[i].weights.scales != nullptr;
+        const bool is_w = !is_c && !is_m;
+        all_coded &= is_c;
+        all_mxfp8 &= is_m;
+        all_words &= is_w;
+    }
+    if (all_coded) {
+        project_tc_sm70_form_kernel<N, Form::Coded><<<blocks, 128, smem, stream>>>(parts, x, cols, n);
+    } else if (all_mxfp8) {
+        project_tc_sm70_form_kernel<N, Form::Mxfp8><<<blocks, 128, smem, stream>>>(parts, x, cols, n);
+    } else if (all_words) {
+        project_tc_sm70_form_kernel<N, Form::Words><<<blocks, 128, smem, stream>>>(parts, x, cols, n);
+    } else {
+        project_tc_sm70_kernel<N, Mxfp8><<<blocks, 128, smem, stream>>>(parts, x, cols, n);
+    }
+}
+
 template <int N, bool Mxfp8>
 __global__ void __launch_bounds__(128)
     project_chunked_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
@@ -404,6 +713,10 @@ void launch_projection(const Parts& parts, bool coded, const B* x, int cols, int
         launch_projection<Mxfp8, true>(parts, coded, x, cols, n, staged, stream);
     } else if (n <= 4) {
         launch_projection<Mxfp8, false>(parts, coded, x, cols, n, 0, stream);
+    } else if ((cols % kChunk) == 0 && n <= 8) {
+        launch_tc_sm70<8, Mxfp8>(parts, x, cols, n, stream);
+    } else if ((cols % kChunk) == 0) {
+        launch_tc_sm70<16, Mxfp8>(parts, x, cols, n, stream);
     } else if (n <= 8) {
         const int blocks = blocks_of(parts, 4 * kWarpRows);
         project_chunked_kernel<8, Mxfp8><<<blocks, 128, 2 * 8 * 32 * sizeof(uint4), stream>>>(
