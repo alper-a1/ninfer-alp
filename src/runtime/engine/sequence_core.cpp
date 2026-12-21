@@ -341,7 +341,7 @@ struct SequenceCore<Instance>::Impl {
     cudaEvent_t prefill_ev_end            = nullptr;
     // Wall-clock decode-vs-prefill duty-cycle tracker (Stage B3): active when
     // prefill_stall_budget_ms > 0 and both decode & prefill are running.
-    double decode_duty_share              = 0.60;
+    double decode_duty_share              = 0.35;
     double decode_round_ns                = 20000000.0;
     double decode_burst_ns                = 0.0;
 
@@ -1378,6 +1378,19 @@ struct SequenceCore<Instance>::Impl {
     // The shortest remaining prompt first, so a short or cached request is not held behind a
     // long one; ties go to the earlier request.
     static bool prefills_before(const Request& a, const Request& b) {
+        const auto rem = [](const Request& r) -> std::size_t {
+            return r.prompt_tokens.size() > r.prefilled ? (r.prompt_tokens.size() - r.prefilled) : 0U;
+        };
+        const bool a_tiny = rem(a) <= kFastLaneMaxPromptTokens;
+        const bool b_tiny = rem(b) <= kFastLaneMaxPromptTokens;
+        if (a_tiny != b_tiny) { return a_tiny; }
+        const auto now     = Clock::now();
+        const bool a_aging = !a_tiny && seconds(a.admitted, now) >= 30.0;
+        const bool b_aging = !b_tiny && seconds(b.admitted, now) >= 30.0;
+        if (a_aging || b_aging) {
+            if (a_aging != b_aging) { return a_aging; }
+            if (a.admitted != b.admitted) { return a.admitted < b.admitted; }
+        }
         const auto priority = [](const Request& r) {
             return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id);
         };
@@ -1414,7 +1427,7 @@ struct SequenceCore<Instance>::Impl {
         if (!decoding || prefill_stall_budget_ms == 0 || !plain_prompt(r)) { return planned; }
         const std::uint32_t max_cap =
             std::min<std::uint32_t>(2048U, instance.executor->options().prefill_chunk);
-        const std::uint32_t min_cap = std::min<std::uint32_t>(256U, max_cap);
+        const std::uint32_t min_cap = std::min<std::uint32_t>(1024U, max_cap);
         const double budget_ns      = static_cast<double>(prefill_stall_budget_ms) * 1e6;
         const double raw            = std::floor(budget_ns / prefill_ns_per_tok);
         std::uint32_t cap = static_cast<std::uint32_t>(
