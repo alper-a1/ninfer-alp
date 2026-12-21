@@ -1401,12 +1401,50 @@ struct SequenceCore<Instance>::Impl {
         return until;
     }
 
+    template <typename T>
+    [[nodiscard]] static constexpr bool instance_batches_shared_prefill() {
+        if constexpr (requires { T::batches_shared_prefill; }) {
+            return T::batches_shared_prefill;
+        } else {
+            return true;
+        }
+    }
+
+    // Total prompt tokens the next prefill turn for `lead` will process, including any co-packed
+    // plain prompts when the executor truly batches forward_pieces().
+    [[nodiscard]] std::uint32_t planned_prefill_tokens(const Request& lead) const {
+        const std::uint32_t lead_n = prefill_step_tokens(lead);
+        if (!instance_batches_shared_prefill<Instance>() || !plain_prompt(lead)) {
+            return lead_n;
+        }
+        const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+        if (lead_n >= chunk) { return lead_n; }
+        std::uint32_t total = lead_n;
+        for (const Slot& slot : slots) {
+            if (!slot.request || slot.request.get() == &lead || slot.request->decoding ||
+                !plain_prompt(*slot.request)) {
+                continue;
+            }
+            if (chunk - total < kMinSharedPiece) { break; }
+            const std::uint32_t n = prefill_step_tokens(*slot.request);
+            const auto left       = static_cast<std::uint32_t>(slot.request->prompt_tokens.size()) -
+                              slot.request->prefilled;
+            if (n > chunk - total) {
+                if (n == left) { continue; }
+                total = chunk;
+                break;
+            }
+            total += n;
+        }
+        return total;
+    }
+
     // Decode rounds that run before a prefill step while other requests generate: the configured
-    // rounds per full chunk, proportionally fewer (at least one) before a shorter step, so a short
-    // prompt is not held behind a long chunk's worth of decode rounds.
+    // rounds per full chunk, proportionally fewer (at least one) before a shorter step, accounting
+    // for total packed tokens when shared_prefill_step() packs multiple sequences.
     [[nodiscard]] std::uint32_t decode_rounds_before(const Request& r) const {
         return prefill_delay(decode_rounds_per_prefill, instance.executor->options().prefill_chunk,
-                             prefill_step_tokens(r));
+                             planned_prefill_tokens(r));
     }
 
     void push_events(Request& r, models::qwen3_5::PublishedOutput published,
@@ -1807,7 +1845,7 @@ struct SequenceCore<Instance>::Impl {
     // prompt that could start from the prefix a packed prompt is about to store waits for it.
     void shared_prefill_step(const std::shared_ptr<Request>& lead) {
         auto& executor = *instance.executor;
-        if (!plain_prompt(*lead)) {
+        if (!instance_batches_shared_prefill<Instance>() || !plain_prompt(*lead)) {
             prefill_step(lead);
             return;
         }

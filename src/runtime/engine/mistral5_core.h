@@ -7,6 +7,10 @@ namespace ninfer::runtime {
 
 struct Mistral5Instance {
     static constexpr auto family = "mistral5";
+    // Mistral5::Executor::forward_pieces() runs pieces sequentially without weight-sharing;
+    // packing additional prompts into lead's step only adds sequential GPU time and stalls
+    // both active decoders and lead's own first token.
+    static constexpr bool batches_shared_prefill = false;
     using Executor               = models::mistral5::Executor;
     using Snapshot               = models::mistral5::Snapshot;
     using Image                  = Snapshot;
