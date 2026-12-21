@@ -1422,8 +1422,11 @@ struct Core {
         auto* base                = static_cast<B*>(words.p);
         const std::int64_t values = std::int64_t(rows) * cols;
         const auto decode         = [&](B* to) {
-            kernels::decode(w, first, rows, cols, to, stream);
-            if (fp16) { kernels::to_half(to, values, stream); }
+            if (fp16) {
+                kernels::decode_fp16(w, first, rows, cols, to, stream);
+            } else {
+                kernels::decode(w, first, rows, cols, to, stream);
+            }
         };
         if (!keeps_decoded) {
             decode(base);
@@ -1559,8 +1562,11 @@ struct Core {
             Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
             if (w.encoded()) {
                 auto* dst = static_cast<B*>(peer.dense_words.p);
-                kernels::decode(w, first, count, cols, dst, peer.dense_stream);
-                if (fp16) { kernels::to_half(dst, std::int64_t(count) * cols, peer.dense_stream); }
+                if (fp16) {
+                    kernels::decode_fp16(w, first, count, cols, dst, peer.dense_stream);
+                } else {
+                    kernels::decode(w, first, count, cols, dst, peer.dense_stream);
+                }
                 weights = dst;
             }
             void* dst_out =

@@ -257,6 +257,14 @@ __global__ void __launch_bounds__(256)
     if (run < runs) { CodedRun<Block>::load(coded, run).store(out + run * 32); }
 }
 
+template <int Block>
+__global__ void __launch_bounds__(256)
+    coded_decode_fp16_kernel(const unsigned char* __restrict__ coded, __half* __restrict__ out,
+                             std::int64_t runs) {
+    const std::int64_t run = std::int64_t(blockIdx.x) * 256 + threadIdx.x;
+    if (run < runs) { CodedRun<Block>::load(coded, run).store_fp16(out + run * 32); }
+}
+
 template <class F>
 void with_geometry(int hidden, F&& f) {
     switch (hidden) {
@@ -335,6 +343,22 @@ void launch_coded_decode(int block, const void* coded, std::int64_t values, __nv
         coded_decode_kernel<256><<<grid, 256, 0, stream>>>(bytes, out, runs);
     } else if (block == 320) {
         coded_decode_kernel<320><<<grid, 256, 0, stream>>>(bytes, out, runs);
+    } else {
+        throw std::invalid_argument("hyper_connection: 12-bit BF16 blocks hold 256 or 320 values");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_coded_decode_fp16(int block, const void* coded, std::int64_t values, void* out,
+                              cudaStream_t stream) {
+    const std::int64_t runs = values / 32;
+    const auto grid         = static_cast<unsigned>((runs + 255) / 256);
+    const auto* bytes       = static_cast<const std::uint8_t*>(coded);
+    auto* dst               = static_cast<__half*>(out);
+    if (block == 256) {
+        coded_decode_fp16_kernel<256><<<grid, 256, 0, stream>>>(bytes, dst, runs);
+    } else if (block == 320) {
+        coded_decode_fp16_kernel<320><<<grid, 256, 0, stream>>>(bytes, dst, runs);
     } else {
         throw std::invalid_argument("hyper_connection: 12-bit BF16 blocks hold 256 or 320 values");
     }

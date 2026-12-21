@@ -31,4 +31,8 @@ void launch_coded_up(int hidden, int tokens, const float* normalized, const floa
 void launch_coded_decode(int block, const void* coded, std::int64_t values, __nv_bfloat16* out,
                          cudaStream_t stream);
 
+// `values` values of a matrix in blocks of `block` directly as FP16 words (saturating at +-65504).
+void launch_coded_decode_fp16(int block, const void* coded, std::int64_t values, void* out,
+                              cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

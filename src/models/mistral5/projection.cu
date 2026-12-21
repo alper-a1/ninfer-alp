@@ -746,6 +746,26 @@ __global__ void __launch_bounds__(256)
     reinterpret_cast<uint4*>(out)[i] = {w[0], w[1], w[2], w[3]};
 }
 
+__global__ void __launch_bounds__(256)
+    mxfp8_words_fp16(const unsigned char* __restrict__ codes, const unsigned char* __restrict__ scales,
+                     std::int64_t eights, B* __restrict__ out) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= eights) { return; }
+    const uint2 c  = reinterpret_cast<const uint2*>(codes)[i];
+    const float s  = __uint_as_float((unsigned(scales[i / 4]) + 8u) << 23);
+    unsigned w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 x =
+            __half22float2(ops::kv_cache_fp8_code2_to_half2_x2m8((j < 2 ? c.x : c.y) >> 16 * (j & 1)));
+        const float lo  = fminf(fmaxf(x.x * s, -65504.0f), 65504.0f);
+        const float hi  = fminf(fmaxf(x.y * s, -65504.0f), 65504.0f);
+        const __half2 h = __floats2half2_rn(lo, hi);
+        w[j]            = *reinterpret_cast<const unsigned*>(&h);
+    }
+    reinterpret_cast<uint4*>(out)[i] = {w[0], w[1], w[2], w[3]};
+}
+
 } // namespace
 
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream) {
@@ -781,6 +801,22 @@ void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStr
     mxfp8_words<<<unsigned((eights + 255) / 256), 256, 0, stream>>>(
         codes, static_cast<const unsigned char*>(matrix.scales) + std::int64_t(first) * cols / 32,
         eights, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void decode_fp16(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream) {
+    const auto* codes =
+        static_cast<const unsigned char*>(matrix.data) + matrix_bytes(matrix, first, cols);
+    const std::int64_t values = std::int64_t(rows) * cols;
+    if (matrix.coded) {
+        ops::detail::launch_coded_decode_fp16(kChunk, codes, values, out, stream);
+        return;
+    }
+    if (!matrix.scales || cols % 32) { throw std::logic_error("Mistral 5: cannot decode matrix"); }
+    const auto* scales =
+        static_cast<const unsigned char*>(matrix.scales) + std::int64_t(first) * (cols / 32);
+    const std::int64_t eights = values / 8;
+    mxfp8_words_fp16<<<unsigned((eights + 255) / 256), 256, 0, stream>>>(codes, scales, eights, out);
     CUDA_CHECK(cudaGetLastError());
 }
 

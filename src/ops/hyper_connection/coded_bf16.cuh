@@ -5,6 +5,7 @@
 
 #include "ops/hyper_connection/coded_read.h"
 
+#include <cuda_fp16.h>
 #include <cstdint>
 
 namespace ninfer::ops::detail {
@@ -75,6 +76,42 @@ struct CodedRun {
             if (index < 0 || index >= 32) { continue; }
             words[index] =
                 static_cast<unsigned short>((words[index] & 0x80ffu) | (record >> 9) << 8);
+        }
+    }
+
+    // Directly decode 32 values to FP16 words (saturating at +-65504), avoiding BF16->FP16 HBM pass.
+    __device__ __forceinline__ void store_fp16(void* at) const {
+        auto* const out      = static_cast<uint4*>(at);
+        const unsigned base4 = coded_base4(tail);
+        uint4 v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint4& b = low[i >> 1];
+            v[i]           = coded_words(coded_word(b, (i & 1) * 2), coded_word(b, (i & 1) * 2 + 1),
+                                         coded_word(codes, i), base4);
+        }
+        const int nex = coded_exceptions(tail);
+        if (nex > 0) {
+            for (int k = 0; k < nex; ++k) {
+                const unsigned record = coded_exception(tail, k);
+                const int index       = static_cast<int>(record & 511u) - 32 * part;
+                if (index < 0 || index >= 32) { continue; }
+                uint4& vec      = v[index >> 3];
+                const int sub   = index & 7;
+                unsigned& word  = sub < 4 ? (sub < 2 ? vec.x : vec.y) : (sub < 6 ? vec.z : vec.w);
+                const int shift = (sub & 1) ? 24 : 8;
+                word            = (word & ~(0x7fu << shift)) | ((record >> 9) << shift);
+            }
+        }
+        auto cvt = [](unsigned word) -> unsigned {
+            const float lo  = fminf(fmaxf(__uint_as_float(word << 16), -65504.0f), 65504.0f);
+            const float hi  = fminf(fmaxf(__uint_as_float(word & 0xffff0000u), -65504.0f), 65504.0f);
+            const __half2 h = __floats2half2_rn(lo, hi);
+            return *reinterpret_cast<const unsigned*>(&h);
+        };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            out[i] = make_uint4(cvt(v[i].x), cvt(v[i].y), cvt(v[i].z), cvt(v[i].w));
         }
     }
 };
