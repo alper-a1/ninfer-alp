@@ -2786,8 +2786,15 @@ struct SequenceCore<Instance>::Impl {
         }
         const double round_ns = step_seconds * 1e9;
         if (round_ns > 0.0) {
-            decode_round_ns = 0.75 * decode_round_ns + 0.25 * std::clamp(round_ns, 1000000.0, 2000000000.0);
-            decode_burst_ns += round_ns;
+            if (decode_run >= 2) {
+                // Only rounds after the first post-prefill sync reflect pure decode time.
+                decode_round_ns =
+                    0.75 * decode_round_ns + 0.25 * std::clamp(round_ns, 1000000.0, 500000000.0);
+                decode_burst_ns += round_ns;
+            } else {
+                // Round 1's wall time includes the async prefill chunk finishing on the stream.
+                decode_burst_ns += decode_round_ns;
+            }
         }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
