@@ -1,6 +1,4 @@
 #include "runtime/engine/mistral5_core.h"
-#include "runtime/engine/muse_glimmer_core.h"
-#include "runtime/engine/flint_core.h"
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
 #include "runtime/engine/prefill_policy.h"
@@ -3666,8 +3664,7 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
         out.kv_capacity_max_page_groups = memory.kv_pages;
     }
     out.kv_cache = impl_->kv_cache;
-    if constexpr (std::is_same_v<Instance, MuseGlimmerInstance> ||
-                  std::is_same_v<Instance, FlintInstance>) {
+    if constexpr (false) {
         // Both unquantized options select binary16 on these families.
         if (out.kv_cache == KvCacheStorage::BFloat16) { out.kv_cache = KvCacheStorage::Float16; }
     }
@@ -3748,8 +3745,6 @@ bool SequenceCore<Instance>::has_failed() const {
     return impl_->failed;
 }
 
-template class SequenceCore<FlintInstance>;
 template class SequenceCore<Mistral5Instance>;
-template class SequenceCore<MuseGlimmerInstance>;
 
 } // namespace ninfer::runtime
