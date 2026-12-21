@@ -253,13 +253,11 @@ struct Core {
     static constexpr std::size_t kMaxTogetherGraphs = 256;
     std::vector<DecodeGraphExecutable> graphs, draft_graphs;
     std::unordered_map<std::uint64_t, DecodeGraphExecutable> together_graphs, draft_batch_graphs;
-    std::unordered_map<std::uint32_t, DecodeGraphExecutable> single_nonres_graphs;
     std::uint64_t tg_hits        = 0;
     std::uint64_t tg_captures    = 0;
     std::uint64_t tg_cap_rejects = 0;
     std::uint64_t tg_row_splits  = 0;
-    std::uint64_t tg_ng_replay   = 0;
-    std::uint64_t tg_ng_other    = 0;
+    std::uint64_t tg_non_graph   = 0;
     bool graphs_resident = false;
     // Reads a narrow call's weights into the L2 cache beside the kernels before those that take
     // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
@@ -3100,7 +3098,7 @@ struct Core {
             cudaMemcpyAsync(ids, anchors.data(), sizeof(int) * b, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), sizeof(int) * at.size(),
                                    cudaMemcpyHostToDevice, stream));
-        const bool can_graph = options.cuda_graphs && b >= 2 && b <= 4;
+        const bool can_graph = options.cuda_graphs && graphs_valid() && b >= 2 && b <= 4;
         std::uint64_t base_key = std::uint64_t(b) << 24;
         if (can_graph) {
             for (int i = 0; i < b; ++i) {
@@ -3464,14 +3462,6 @@ struct Core {
         return true;
     }
 
-    std::uint64_t residency_bits() const noexcept {
-        const std::uint64_t r0 = (!delivery || delivery->fully_resident()) ? 1ULL : 0ULL;
-        const std::uint64_t r1 =
-            (peers.size() <= 1 || !peers[1].delivery || peers[1].delivery->fully_resident()) ? 1ULL
-                                                                                              : 0ULL;
-        return r0 | (r1 << 1);
-    }
-
     // The trail slice a verification of `slot` writes inside shared_trail.
     kernels::Trail trail(std::uint32_t slot, std::uint32_t width) {
         auto& s = sequences.at(slot);
@@ -3527,44 +3517,10 @@ struct Core {
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         const int n = int(input.size());
-        const bool single_graph_ok =
-            slot == 0 && options.cuda_graphs && !first && rows == input.size() &&
-            input.size() <= kGraphTokens &&
-            (n == 1 || (verifies && !seq.round_replays && seq.trail_offset == 0)) &&
-            seq.next_image == seq.items.size();
-        if (single_graph_ok && graphs_valid() && input.size() <= graphs.size()) {
+        if (slot == 0 && graphs_valid() && !first && rows == input.size() &&
+            input.size() <= graphs.size() && (n == 1 || (verifies && !seq.round_replays && seq.trail_offset == 0)) &&
+            seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
-        } else if (single_graph_ok && !graphs_valid()) {
-            const std::uint32_t skey =
-                (static_cast<std::uint32_t>(residency_bits()) << 8) | static_cast<std::uint32_t>(n);
-            auto it = single_nonres_graphs.find(skey);
-            if (it == single_nonres_graphs.end() && single_nonres_graphs.size() < 48U) {
-                CUDA_CHECK(ninfer::wait_for_stream(stream));
-                DecodeGraphDefinition def;
-                def.capture(stream, [&] {
-                    run(std::array{Part{&seq, 0, n,
-                                        verifies ? trail(slot, std::uint32_t(n)) : kernels::Trail{}}},
-                        n, int(options.max_context), int(rows), int(first));
-                });
-                DecodeGraphExecutable exec;
-                exec.instantiate(def);
-                exec.upload(stream);
-                it = single_nonres_graphs.emplace(skey, std::move(exec)).first;
-            }
-            if (it != single_nonres_graphs.end()) {
-                it->second.launch(stream);
-            } else {
-                span_rows = static_cast<float*>(borrowed.p);
-                if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
-                    prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
-                                                          std::size_t(n) * span_row);
-                }
-                run(std::array{Part{&seq, 0, n,
-                                    verifies ? trail(slot, std::uint32_t(n)) : kernels::Trail{}}},
-                    n, int(seq.position) + n, int(rows), int(first));
-                span_rows      = nullptr;
-                prompt_scratch = nullptr;
-            }
         } else {
             span_rows = static_cast<float*>(borrowed.p);
             if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
@@ -3628,13 +3584,12 @@ struct Core {
             for (int j = 0; j < count; ++j) {
                 if (parts[j].sequence->round_replays) { any_replay = true; }
             }
-            const bool can_graph = options.cuda_graphs && row == 0 &&
+            const bool can_graph = options.cuda_graphs && graphs_valid() && row == 0 &&
                                    count >= 2 && count <= 4 && n <= kernels::projection_tokens &&
                                    !any_replay;
             if (can_graph) {
                 std::uint64_t gkey = (std::uint64_t(count) << 56) |
-                                     (std::uint64_t(verifies ? 1 : 0) << 55) |
-                                     (residency_bits() << 52);
+                                     (std::uint64_t(verifies ? 1 : 0) << 55);
                 for (int j = 0; j < count; ++j) {
                     const std::uint64_t sidx =
                         std::uint64_t(parts[j].sequence - sequences.data()) & 0x7ULL;
@@ -3667,29 +3622,25 @@ struct Core {
             } else {
                 if (row > 0) {
                     ++tg_row_splits;
-                } else if (any_replay) {
-                    ++tg_ng_replay;
                 } else {
-                    ++tg_ng_other;
+                    ++tg_non_graph;
                 }
                 run(Parts(parts).first(count), n, limit, n, int(row));
             }
             const std::uint64_t tg_total =
-                tg_hits + tg_captures + tg_cap_rejects + tg_row_splits + tg_ng_replay + tg_ng_other;
+                tg_hits + tg_captures + tg_cap_rejects + tg_row_splits + tg_non_graph;
             if (tg_total > 0 && (tg_total % 1000ULL) == 0ULL) {
                 const double hit_pct = 100.0 * static_cast<double>(tg_hits) / static_cast<double>(tg_total);
                 std::fprintf(stderr,
                              "[mistral5 together_graphs] entries=%zu/%zu total=%llu hits=%llu (%.1f%%) "
-                             "captures=%llu cap_rejects=%llu row_splits=%llu ng_replay=%llu ng_other=%llu res=%llu\n",
+                             "captures=%llu cap_rejects=%llu row_splits=%llu non_graph=%llu\n",
                              together_graphs.size(), kMaxTogetherGraphs,
                              static_cast<unsigned long long>(tg_total),
                              static_cast<unsigned long long>(tg_hits), hit_pct,
                              static_cast<unsigned long long>(tg_captures),
                              static_cast<unsigned long long>(tg_cap_rejects),
                              static_cast<unsigned long long>(tg_row_splits),
-                             static_cast<unsigned long long>(tg_ng_replay),
-                             static_cast<unsigned long long>(tg_ng_other),
-                             static_cast<unsigned long long>(residency_bits()));
+                             static_cast<unsigned long long>(tg_non_graph));
             }
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
@@ -4004,7 +3955,7 @@ void Executor::warm_up() {
                     }
                     // Non-verifying w=1 together graph
                     {
-                        std::uint64_t gkey = (std::uint64_t(b) << 56) | (p.residency_bits() << 52);
+                        std::uint64_t gkey = std::uint64_t(b) << 56;
                         for (std::uint32_t i = 0; i < b; ++i) {
                             p.sequences[i].trail_offset  = 0;
                             p.sequences[i].round_replays = false;
@@ -4023,7 +3974,7 @@ void Executor::warm_up() {
                     for (std::uint32_t w = 2U; w <= max_w; ++w) {
                         const std::size_t need = std::size_t(w - 1U);
                         if (need * b > p.shared_trail_rows) { break; }
-                        std::uint64_t gkey = (std::uint64_t(b) << 56) | (1ULL << 55) | (p.residency_bits() << 52);
+                        std::uint64_t gkey = (std::uint64_t(b) << 56) | (1ULL << 55);
                         std::size_t cursor = 0;
                         int row = 0;
                         for (std::uint32_t i = 0; i < b; ++i) {
