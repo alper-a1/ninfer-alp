@@ -234,6 +234,9 @@ struct Core {
     cudaStream_t sym_moe_stream   = nullptr;
     cudaEvent_t sym_moe_fork_ev   = nullptr;
     cudaEvent_t sym_moe_join_ev   = nullptr;
+    std::array<cudaStream_t, 4> attn_streams{};
+    cudaEvent_t attn_fork_ev = nullptr;
+    std::array<cudaEvent_t, 4> attn_join_ev{};
     cudaEvent_t rank0_sync_ev = nullptr;
     cudaStream_t p2p_dma_down_stream = nullptr; // copy-engine prefill DMA Rank 0 -> Rank 1
     cudaEvent_t p2p_dma_ev0          = nullptr; // eager prefill DMA Rank 0 -> Rank 1
@@ -740,6 +743,11 @@ struct Core {
                 reserve(dense_partial_f32, std::size_t(n) * hidden * sizeof(float));
                 if (dense_p2p || m.delta_tp) {
                     CUDA_CHECK(cudaEventCreateWithFlags(&rank0_sync_ev, cudaEventDisableTiming));
+                        for (int ai = 0; ai < 4; ++ai) {
+                            CUDA_CHECK(cudaStreamCreateWithFlags(&attn_streams[ai], cudaStreamNonBlocking));
+                            CUDA_CHECK(cudaEventCreateWithFlags(&attn_join_ev[ai], cudaEventDisableTiming));
+                        }
+                        CUDA_CHECK(cudaEventCreateWithFlags(&attn_fork_ev, cudaEventDisableTiming));
                 }
                 if (dense_p2p) {
                     CUDA_CHECK(cudaStreamCreateWithFlags(&p2p_dma_down_stream, cudaStreamNonBlocking));
@@ -1026,6 +1034,11 @@ struct Core {
         if (p2p_x_ready_ev) { (void)cudaEventDestroy(p2p_x_ready_ev); }
         if (p2p_x_dma_ev) { (void)cudaEventDestroy(p2p_x_dma_ev); }
         if (p2p_rest_dma_ev) { (void)cudaEventDestroy(p2p_rest_dma_ev); }
+        for (int ai = 0; ai < 4; ++ai) {
+            if (attn_streams[ai]) { (void)cudaStreamDestroy(attn_streams[ai]); }
+            if (attn_join_ev[ai]) { (void)cudaEventDestroy(attn_join_ev[ai]); }
+        }
+        if (attn_fork_ev) { (void)cudaEventDestroy(attn_fork_ev); }
         if (sym_moe_stream) {
             (void)ninfer::wait_for_stream(sym_moe_stream);
             (void)cudaStreamDestroy(sym_moe_stream);
@@ -2196,24 +2209,63 @@ struct Core {
         // The partial results of a few tokens; a wide call leaves none.
         auto* results =
             reinterpret_cast<float*>((reinterpret_cast<std::uintptr_t>(tmp) + 15) / 16 * 16);
-        each([&](const Part& part, int row, int m, const int* at) {
-            kernels::Attention rows = a;
-            rows.q += row * attention_width, rows.k += row * 256, rows.v += row * 256,
-            rows.out += row * attention_width;
-            if (indexed) { rows.idx_k += row * 128; }
-            if (selects) { rows.idx_weight += row * G::index_heads, rows.idx_q += row * index_q; }
-            if (a.form == KvForm::Index) {
-                const kernels::SealedLists lists{
-                    static_cast<int*>(top.p), static_cast<unsigned char*>(masks.p),
-                    static_cast<int*>(counts.p), static_cast<int*>(list_positions.p)};
-                kernels::attend_sealed<G>(rows, layer_cache(*part.sequence, l.state),
-                                          sealed_view(*part.sequence, l.state, m), at, limit,
-                                          index_rows, lists, *sealed_space, m, stream);
-            } else {
-                kernels::attend<G>(rows, layer_cache(*part.sequence, l.state), at, limit,
-                                   index_rows, results, m, stream);
+        const std::size_t res_used = std::size_t(reinterpret_cast<std::byte*>(results) -
+                                                 static_cast<std::byte*>(scratch.p));
+        const std::size_t res_need =
+            std::size_t(n) * kernels::attention_parts<G> * sizeof(float);
+        const bool par_attn = a.form != KvForm::Index && attn_fork_ev != nullptr &&
+                              parts.size() >= 2 && parts.size() <= 4 &&
+                              n <= kernels::projection_tokens &&
+                              (!selects || n <= index_rows) &&
+                              (res_used + res_need <= scratch.bytes);
+        if (par_attn) {
+            CUDA_CHECK(cudaEventRecord(attn_fork_ev, stream));
+            const std::size_t sc_stride =
+                selects ? std::size_t(kernels::index_stride(limit)) : 0;
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                const Part& part = parts[i];
+                const int row    = part.first;
+                const int m      = part.n;
+                cudaStream_t as  = attn_streams[i];
+                CUDA_CHECK(cudaStreamWaitEvent(as, attn_fork_ev, 0));
+                kernels::Attention rows = a;
+                rows.q += row * attention_width, rows.k += row * 256, rows.v += row * 256,
+                rows.out += row * attention_width;
+                if (indexed) { rows.idx_k += row * 128; }
+                if (selects) {
+                    rows.idx_weight += row * G::index_heads;
+                    rows.idx_q += row * index_q;
+                    rows.scores += std::size_t(row) * sc_stride;
+                    rows.top += std::size_t(row) * index_top;
+                }
+                float* my_res = results + std::size_t(row) * kernels::attention_parts<G>;
+                kernels::attend<G>(rows, layer_cache(*part.sequence, l.state), at + i, limit,
+                                   std::max(1, index_rows / 4), my_res, m, as);
+                CUDA_CHECK(cudaEventRecord(attn_join_ev[i], as));
             }
-        });
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, attn_join_ev[i], 0));
+            }
+        } else {
+            each([&](const Part& part, int row, int m, const int* at) {
+                kernels::Attention rows = a;
+                rows.q += row * attention_width, rows.k += row * 256, rows.v += row * 256,
+                rows.out += row * attention_width;
+                if (indexed) { rows.idx_k += row * 128; }
+                if (selects) { rows.idx_weight += row * G::index_heads, rows.idx_q += row * index_q; }
+                if (a.form == KvForm::Index) {
+                    const kernels::SealedLists lists{
+                        static_cast<int*>(top.p), static_cast<unsigned char*>(masks.p),
+                        static_cast<int*>(counts.p), static_cast<int*>(list_positions.p)};
+                    kernels::attend_sealed<G>(rows, layer_cache(*part.sequence, l.state),
+                                              sealed_view(*part.sequence, l.state, m), at, limit,
+                                              index_rows, lists, *sealed_space, m, stream);
+                } else {
+                    kernels::attend<G>(rows, layer_cache(*part.sequence, l.state), at, limit,
+                                       index_rows, results, m, stream);
+                }
+            });
+        }
         linear(l.out, a.out, y, hidden, attention_width, n);
     }
 
