@@ -1215,17 +1215,30 @@ struct SequenceCore<Instance>::Impl {
                 const bool head_fits    = head_expired || context_fits(head, *head_slot);
                 bool took_fast_lane     = false;
 
-                // Fast-lane admission & backfill for short aux requests (<= 2K prompt tokens):
-                // jump ahead of a larger queued request (bounded to prevent starvation), or
-                // backfill past a head blocked on shared KV room.
+                // Estimate uncached prompt tokens (accounting for both on-slot prefix reuse and
+                // host-cached prefix images) so 99%-cached long agentic turns qualify for fast-lane.
+                const auto uncached_tokens = [&](const Request& req, std::uint32_t s) -> std::size_t {
+                    std::size_t reused_n = reuse(slots[s], req);
+                    if (reuse_prefixes && req.reusable) {
+                        reused_n = std::max<std::size_t>(reused_n, find_stored(req).second);
+                    }
+                    return req.prompt_tokens.size() > reused_n ? (req.prompt_tokens.size() - reused_n)
+                                                               : 0U;
+                };
+                const std::size_t head_uncached = uncached_tokens(head, *head_slot);
+
+                // Fast-lane admission & backfill for short or heavily-cached turns
+                // (<= 2K uncached prompt tokens): jump ahead of a larger cold queued request
+                // (bounded to prevent starvation), or backfill past a head blocked on shared KV room.
                 if (!head_expired && pending.size() > 1 &&
-                    (!head_fits || (head.prompt_tokens.size() > kFastLaneMaxPromptTokens &&
+                    (!head_fits || (head_uncached > kFastLaneMaxPromptTokens &&
                                     fast_lane_skips < kMaxFastLaneSkips))) {
                     for (std::size_t idx = 1; idx < pending.size(); ++idx) {
                         const Request& cand = *pending[idx];
-                        if (cand.prompt_tokens.size() > kFastLaneMaxPromptTokens) { continue; }
-                        auto slot = best_idle_slot(cand);
-                        if (slot && context_fits(cand, *slot)) {
+                        auto slot           = best_idle_slot(cand);
+                        if (!slot) { continue; }
+                        if (uncached_tokens(cand, *slot) > kFastLaneMaxPromptTokens) { continue; }
+                        if (context_fits(cand, *slot)) {
                             chosen         = idx;
                             best           = slot;
                             took_fast_lane = true;
