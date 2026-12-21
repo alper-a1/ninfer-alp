@@ -374,7 +374,7 @@ struct TcWeights8<Form::Words> {
             h4.y = bf2_to_fp16x2(w[r].y);
             h4.z = bf2_to_fp16x2(w[r].z);
             h4.w = bf2_to_fp16x2(w[r].w);
-            *reinterpret_cast<uint4*>(dst + r * stride + 8 * lane) = h4;
+            *reinterpret_cast<uint4*>(dst + r * stride + ((8 * lane) ^ ((r & 3) << 4))) = h4;
         }
     }
 };
@@ -407,7 +407,7 @@ struct TcWeights8<Form::Mxfp8> {
             h4.y = *reinterpret_cast<const unsigned*>(&h1);
             h4.z = *reinterpret_cast<const unsigned*>(&h2);
             h4.w = *reinterpret_cast<const unsigned*>(&h3);
-            *reinterpret_cast<uint4*>(dst + r * stride + 8 * lane) = h4;
+            *reinterpret_cast<uint4*>(dst + r * stride + ((8 * lane) ^ ((r & 3) << 4))) = h4;
         }
     }
 };
@@ -416,29 +416,39 @@ template <>
 struct TcWeights8<Form::Coded> {
     uint2 low[8];
     unsigned codes[8];
-    uint4 tail[8];
+    uint4 my_tail; // Only lanes 0..7 hold row 0..7 tails (-28 regs/thread!)
     __device__ __forceinline__ void load(const unsigned char* base, const unsigned char*,
                                          int first, int rows, int cols, int c, int lane) {
         constexpr std::int64_t bytes = ops::detail::kCodedBytes<kChunk>;
         const int chunks = cols / kChunk;
+        if (lane < 8) {
+            const int sr  = (first + lane < rows) ? lane : 0;
+            const auto* p = base + (std::int64_t(sr) * chunks + c) * bytes;
+            my_tail       = *reinterpret_cast<const uint4*>(p + kChunk / 2 * 3);
+        }
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const int sr  = (first + r < rows) ? r : 0;
             const auto* p = base + (std::int64_t(sr) * chunks + c) * bytes;
             low[r]        = *reinterpret_cast<const uint2*>(p + 8 * lane);
             codes[r]      = *reinterpret_cast<const unsigned*>(p + kChunk + 4 * lane);
-            tail[r]       = *reinterpret_cast<const uint4*>(p + kChunk / 2 * 3);
         }
     }
     __device__ __forceinline__ void unpack_to_smem(__half* dst, int stride, int lane) const {
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            uint4 out = ops::detail::coded_words(low[r].x, low[r].y, codes[r],
-                                                 ops::detail::coded_base4(tail[r]));
-            const int nex = ops::detail::coded_exceptions(tail[r]);
+            const unsigned t0    = __shfl_sync(0xffffffffu, my_tail.x, r);
+            const unsigned base4 = (t0 & 0xffu) * 0x01010101u;
+            const int nex        = static_cast<int>((t0 >> 8) & 0xffu);
+            uint4 out            = ops::detail::coded_words(low[r].x, low[r].y, codes[r], base4);
             if (nex > 0) {
+                uint4 rt;
+                rt.x = t0;
+                rt.y = __shfl_sync(0xffffffffu, my_tail.y, r);
+                rt.z = __shfl_sync(0xffffffffu, my_tail.z, r);
+                rt.w = __shfl_sync(0xffffffffu, my_tail.w, r);
                 for (int k = 0; k < nex; ++k) {
-                    const unsigned record = ops::detail::coded_exception(tail[r], k);
+                    const unsigned record = ops::detail::coded_exception(rt, k);
                     const int index       = int(record & 511u) - 8 * lane;
                     if (index < 0 || index >= 8) { continue; }
                     unsigned& word  = index < 4 ? (index < 2 ? out.x : out.y) : (index < 6 ? out.z : out.w);
@@ -451,7 +461,7 @@ struct TcWeights8<Form::Coded> {
             h4.y = bf2_to_fp16x2(out.y);
             h4.z = bf2_to_fp16x2(out.z);
             h4.w = bf2_to_fp16x2(out.w);
-            *reinterpret_cast<uint4*>(dst + r * stride + 8 * lane) = h4;
+            *reinterpret_cast<uint4*>(dst + r * stride + ((8 * lane) ^ ((r & 3) << 4))) = h4;
         }
     }
 };
@@ -459,7 +469,9 @@ struct TcWeights8<Form::Coded> {
 template <int N, Form F>
 __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int first,
                                                      const B* __restrict__ x, int cols, int n) {
-    constexpr int kStride = kChunk + 8; // 264 halves = 528B (16B-aligned, bank-conflict-free)
+    // 256 halves = 512B/row -> (2*16+32)*512 = 32 KiB exact -> 3 CTAs/SM in Volta 96 KiB SMEM!
+    // XOR swizzle ((row & 3) << 4) preserves 16B alignment and eliminates all bank conflicts.
+    constexpr int kStride = kChunk;
     constexpr int kGroups = N / 8;
 
     const int tid  = int(threadIdx.x);
@@ -469,6 +481,7 @@ __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int
     const int q    = (lane >> 2) & 3;
     const int m_r  = (lane & 3) + 4 * h;
     const int n_c  = (lane & 3) + 4 * h;
+    const int swiz = (lane & 3) << 4;
 
     const int chunks = cols / kChunk;
     const std::int64_t row_bytes = F == Form::Coded ? chunks * ops::detail::kCodedBytes<kChunk>
@@ -491,6 +504,7 @@ __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int
         for (int idx = tid; idx < total; idx += 128) {
             const int tok = idx >> 5;
             const int seg = idx & 31;
+            const int col = (seg * 8) ^ ((tok & 3) << 4);
             if (tok < n) {
                 const uint4 v = x_u4[tok * col8 + 32 * c + seg];
                 uint4 h4;
@@ -498,9 +512,9 @@ __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int
                 h4.y = bf2_to_fp16x2(v.y);
                 h4.z = bf2_to_fp16x2(v.z);
                 h4.w = bf2_to_fp16x2(v.w);
-                *reinterpret_cast<uint4*>(dst + tok * kStride + seg * 8) = h4;
+                *reinterpret_cast<uint4*>(dst + tok * kStride + col) = h4;
             } else {
-                *reinterpret_cast<uint4*>(dst + tok * kStride + seg * 8) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(dst + tok * kStride + col) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
     };
@@ -533,11 +547,12 @@ __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int
         const __half* sw = my_sw + m_r * kStride;
 #pragma unroll
         for (int k0 = 0; k0 < kChunk; k0 += 16) {
-            const uint2 av = *reinterpret_cast<const uint2*>(sw + k0 + 4 * q);
+            const int k_swiz = (k0 ^ swiz) + 4 * q;
+            const uint2 av = *reinterpret_cast<const uint2*>(sw + k_swiz);
 #pragma unroll
             for (int g = 0; g < kGroups; ++g) {
                 if (g * 8 >= n) { break; }
-                const uint2 bv = *reinterpret_cast<const uint2*>(sx + g * 8 * kStride + k0 + 4 * q);
+                const uint2 bv = *reinterpret_cast<const uint2*>(sx + g * 8 * kStride + k_swiz);
                 tc_mma884(acc[g], av.x, av.y, bv.x, bv.y);
             }
         }
@@ -581,29 +596,8 @@ __global__ void __launch_bounds__(128, 3)
 }
 
 template <int N, bool Mxfp8>
-__global__ void __launch_bounds__(128, 2)
-    project_tc_sm70_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
-    constexpr int kRows = 32;
-    int tile = blockIdx.x, which = 0;
-    while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
-        tile -= (parts.at[which++].rows + kRows - 1) / kRows;
-    }
-    const Projection& part = parts.at[which];
-    const int first        = tile * kRows + (int(threadIdx.x) >> 5) * 8;
-    if (part.weights.coded) {
-        project_rows_tc_sm70<N, Form::Coded>(part, first, x, cols, n);
-    } else if (Mxfp8 && part.weights.scales) {
-        project_rows_tc_sm70<N, Form::Mxfp8>(part, first, x, cols, n);
-    } else {
-        project_rows_tc_sm70<N, Form::Words>(part, first, x, cols, n);
-    }
-}
-
-template <int N, bool Mxfp8>
 void launch_tc_sm70(const Parts& parts, const B* x, int cols, int n, cudaStream_t stream) {
-    int blocks = 0;
-    for (int i = 0; i < parts.count; ++i) { blocks += (parts.at[i].rows + 31) / 32; }
-    constexpr std::size_t smem = (2 * N + 32) * (kChunk + 8) * sizeof(__half);
+    constexpr std::size_t smem = (2 * N + 32) * kChunk * sizeof(__half);
     static const bool configured = [] {
         auto set_carve = [](const void* fn) {
             cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -612,27 +606,33 @@ void launch_tc_sm70(const Parts& parts, const B* x, int cols, int n, cudaStream_
         set_carve(reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Coded>));
         set_carve(reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Mxfp8>));
         set_carve(reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Words>));
-        set_carve(reinterpret_cast<const void*>(project_tc_sm70_kernel<N, Mxfp8>));
         return true;
     }();
     (void)configured;
-    bool all_coded = true, all_mxfp8 = Mxfp8, all_words = true;
+    Parts p_coded{}, p_mxfp8{}, p_words{};
+    int b_coded = 0, b_mxfp8 = 0, b_words = 0;
     for (int i = 0; i < parts.count; ++i) {
-        const bool is_c = parts.at[i].weights.coded;
-        const bool is_m = Mxfp8 && !is_c && parts.at[i].weights.scales != nullptr;
-        const bool is_w = !is_c && !is_m;
-        all_coded &= is_c;
-        all_mxfp8 &= is_m;
-        all_words &= is_w;
+        const auto& pt = parts.at[i];
+        const int b    = (pt.rows + 31) / 32;
+        if (pt.weights.coded) {
+            p_coded.at[p_coded.count++] = pt;
+            b_coded += b;
+        } else if (Mxfp8 && pt.weights.scales != nullptr) {
+            p_mxfp8.at[p_mxfp8.count++] = pt;
+            b_mxfp8 += b;
+        } else {
+            p_words.at[p_words.count++] = pt;
+            b_words += b;
+        }
     }
-    if (all_coded) {
-        project_tc_sm70_form_kernel<N, Form::Coded><<<blocks, 128, smem, stream>>>(parts, x, cols, n);
-    } else if (all_mxfp8) {
-        project_tc_sm70_form_kernel<N, Form::Mxfp8><<<blocks, 128, smem, stream>>>(parts, x, cols, n);
-    } else if (all_words) {
-        project_tc_sm70_form_kernel<N, Form::Words><<<blocks, 128, smem, stream>>>(parts, x, cols, n);
-    } else {
-        project_tc_sm70_kernel<N, Mxfp8><<<blocks, 128, smem, stream>>>(parts, x, cols, n);
+    if (p_coded.count > 0) {
+        project_tc_sm70_form_kernel<N, Form::Coded><<<b_coded, 128, smem, stream>>>(p_coded, x, cols, n);
+    }
+    if (p_mxfp8.count > 0) {
+        project_tc_sm70_form_kernel<N, Form::Mxfp8><<<b_mxfp8, 128, smem, stream>>>(p_mxfp8, x, cols, n);
+    }
+    if (p_words.count > 0) {
+        project_tc_sm70_form_kernel<N, Form::Words><<<b_words, 128, smem, stream>>>(p_words, x, cols, n);
     }
 }
 
