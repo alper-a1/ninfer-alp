@@ -627,7 +627,7 @@ __global__ void __launch_bounds__(128)
             for (int i = tid; i < K / 8; i += 128) { reinterpret_cast<uint4*>(xs[g])[i] = from[i]; }
         }
         __syncthreads();
-        float acc[kTogether][2][4] = {};
+        float acc[kTogether] = {};
         for (int first = 0; first < kSteps; first += kAhead) {
             stash();
             __syncwarp();
@@ -645,33 +645,35 @@ __global__ void __launch_bounds__(128)
                 const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
                 const unsigned codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
                 const float s        = block_scale(mine[i * kBlock]);
+                float blk_sum[kTogether] = {};
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     unsigned a, b;
                     codes_bf16(codes, 4 * half, a, b);
                     const float2 p = pair_of(a), q = pair_of(b);
-                    const float v0 = __fmul_rn(p.x, s), v1 = __fmul_rn(p.y, s),
-                                v2 = __fmul_rn(q.x, s), v3 = __fmul_rn(q.y, s);
 #pragma unroll
                     for (int g = 0; g < kTogether; ++g) {
                         if (g < now) {
                             const uint2 in = *reinterpret_cast<const uint2*>(
                                 &xs[g][(first + i) * kCols + 16 * half + 4 * quarter]);
                             const float2 c = pair_of(in.x), d = pair_of(in.y);
-                            acc[g][half][0] = __fmaf_rn(v0, c.x, acc[g][half][0]);
-                            acc[g][half][1] = __fmaf_rn(v1, c.y, acc[g][half][1]);
-                            acc[g][half][2] = __fmaf_rn(v2, d.x, acc[g][half][2]);
-                            acc[g][half][3] = __fmaf_rn(v3, d.y, acc[g][half][3]);
+                            float t = __fmaf_rn(p.x, c.x, blk_sum[g]);
+                            t       = __fmaf_rn(p.y, c.y, t);
+                            t       = __fmaf_rn(q.x, d.x, t);
+                            blk_sum[g] = __fmaf_rn(q.y, d.y, t);
                         }
                     }
+                }
+#pragma unroll
+                for (int g = 0; g < kTogether; ++g) {
+                    if (g < now) { acc[g] = __fmaf_rn(s, blk_sum[g], acc[g]); }
                 }
             }
             __syncwarp(); // the next blocks replace these
         }
 #pragma unroll
         for (int g = 0; g < kTogether; ++g) {
-            float sum = ((acc[g][0][0] + acc[g][1][0]) + (acc[g][0][1] + acc[g][1][1])) +
-                        ((acc[g][0][2] + acc[g][1][2]) + (acc[g][0][3] + acc[g][1][3]));
+            float sum = acc[g];
             sum += __shfl_xor_sync(0xffffffffU, sum, 1);
             sum += __shfl_xor_sync(0xffffffffU, sum, 2);
             if (g < now && !quarter) {
@@ -792,6 +794,16 @@ void narrow_experts(const Layer& l, const void* const* table, int count, const i
                     const B* input, B* intermediate, B* products, int n, int routes,
                     cudaStream_t stream) {
     constexpr int latent = G::latent, width = G::width;
+    static const bool carved = [] {
+        cudaFuncSetAttribute(reinterpret_cast<const void*>(narrow_kernel<latent, width, true>),
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(reinterpret_cast<const void*>(narrow_kernel<width, latent, false>),
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        return true;
+    }();
+    (void)carved;
     narrow_kernel<latent, width, true><<<dim3(width / 32, n * routes), 128, 0, stream>>>(
         l.w1, table, count, ids, input, intermediate, routes);
     narrow_kernel<width, latent, false><<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
