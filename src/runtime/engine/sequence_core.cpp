@@ -252,8 +252,9 @@ struct SequenceCore<Instance>::Impl {
         // What `anchor` is: the prompt's turn closure, or its end where a next turn keeps it
         // (the rewrite checkpoint's response replay).
         PrefixReusePath anchor_path = PrefixReusePath::PrivateTurnClosure;
-        std::uint64_t last_used = 0;
-        bool disposable         = false; // its last request's
+        std::uint64_t last_used     = 0;
+        Clock::time_point idle_since{};
+        bool disposable             = false; // its last request's
     };
 
     struct SampleRow {
@@ -359,6 +360,7 @@ struct SequenceCore<Instance>::Impl {
     // Wall-clock decode-vs-prefill duty-cycle tracker (Stage B3): active when
     // prefill_stall_budget_ms > 0 and both decode & prefill are running.
     double decode_duty_share              = 0.35;
+    double idle_spill_seconds             = 5.0;
     double decode_round_ns                = 20000000.0;
     double decode_burst_ns                = 0.0;
     std::shared_ptr<Request> prefill_ev_req;
@@ -523,6 +525,11 @@ struct SequenceCore<Instance>::Impl {
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         prefill_stall_budget_ms = options.prefill_stall_budget_ms;
+        if (const char* env_spill = std::getenv("NINFER_IDLE_KV_SPILL_S")) {
+            char* end = nullptr;
+            const double v = std::strtod(env_spill, &end);
+            if (end != env_spill && v >= 0.0 && v <= 3600.0) { idle_spill_seconds = v; }
+        }
         if (const char* env_share = std::getenv("NINFER_DECODE_DUTY_SHARE")) {
             char* end = nullptr;
             const double parsed = std::strtod(env_share, &end);
@@ -763,9 +770,15 @@ struct SequenceCore<Instance>::Impl {
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex);
-                queue_cv.wait(lock, [&] {
-                    return stopping || !pending.empty() || any_active() || session.tasks.pending();
-                });
+                if (has_spillable_idle_kv()) {
+                    queue_cv.wait_for(lock, std::chrono::seconds(1), [&] {
+                        return stopping || !pending.empty() || any_active() || session.tasks.pending();
+                    });
+                } else {
+                    queue_cv.wait(lock, [&] {
+                        return stopping || !pending.empty() || any_active() || session.tasks.pending();
+                    });
+                }
                 if (stopping) {
                     session.tasks.close(lock);
                     auto waiting = std::move(pending);
@@ -789,6 +802,7 @@ struct SequenceCore<Instance>::Impl {
                 // can take as long as the whole prompt.
                 if (admit()) { publish_stats(); }
                 worked = step();
+                if (reclaim_idle_kv()) { worked = true; }
                 check_progress();
             } catch (...) { fail_engine(std::current_exception()); }
             publish_stats();
@@ -1118,6 +1132,50 @@ struct SequenceCore<Instance>::Impl {
     void release(std::uint32_t s) {
         if (reuse_prefixes) { retire(s); }
         clear_session(s);
+    }
+
+    [[nodiscard]] bool has_spillable_idle_kv() const {
+        if (!store.enabled() || !reuse_prefixes || idle_spill_seconds <= 0.0) { return false; }
+        if (instance.executor->telemetry_snapshot().residency_mask == 3U) { return false; }
+        for (const Slot& slot : slots) {
+            if (!slot.request && slot.fed.size() >= kMinStoredTokens &&
+                slot.idle_since != Clock::time_point{}) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Proactively clones idle slots to L2 host cache and unmaps their GPU KV when experts are
+    // evicted (residency_mask < 3), letting delivery->grow_cache() pull experts back into HBM2.
+    bool reclaim_idle_kv() {
+        if (!store.enabled() || !reuse_prefixes || idle_spill_seconds <= 0.0) { return false; }
+        const auto snap = instance.executor->telemetry_snapshot();
+        if (snap.residency_mask == 3U) { return false; }
+        const auto now = Clock::now();
+        std::optional<std::uint32_t> victim;
+        std::size_t victim_tokens = 0;
+        for (std::uint32_t i = 0; i < slots.size(); ++i) {
+            const Slot& slot = slots[i];
+            if (slot.request || slot.fed.size() < kMinStoredTokens ||
+                slot.idle_since == Clock::time_point{}) {
+                continue;
+            }
+            if (seconds(slot.idle_since, now) < idle_spill_seconds) { continue; }
+            if (!victim || slot.fed.size() > victim_tokens) {
+                victim        = i;
+                victim_tokens = slot.fed.size();
+            }
+        }
+        if (!victim) { return false; }
+        release(*victim);
+        slots[*victim].idle_since = Clock::time_point{};
+        const auto after = instance.executor->telemetry_snapshot();
+        publish_diagnostic(diagnostics, DiagnosticLevel::Info,
+                           "idle_kv_spill: slot %u (%zu tok) -> L2 host cache (res %u -> %u, kv %llu)",
+                           *victim, victim_tokens, snap.residency_mask, after.residency_mask,
+                           static_cast<unsigned long long>(after.kv_tokens));
+        return true;
     }
 
     static void forget(Slot& slot) {
@@ -1954,7 +2012,8 @@ struct SequenceCore<Instance>::Impl {
             instance.executor->trim_pages(
                 r.slot, static_cast<std::uint32_t>(std::max(held.fed.size(), held.anchor.size())));
         }
-        held.request = nullptr;
+        held.request    = nullptr;
+        held.idle_since = now;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
             result.slot           = static_cast<std::int32_t>(r.slot);
