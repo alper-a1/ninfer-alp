@@ -1498,11 +1498,11 @@ struct SequenceCore<Instance>::Impl {
         const bool b_tiny = rem(b) <= kFastLaneMaxPromptTokens;
         if (a_tiny != b_tiny) { return a_tiny; }
         const auto now     = Clock::now();
-        const bool a_aging = !a_tiny && seconds(a.admitted, now) >= 30.0;
-        const bool b_aging = !b_tiny && seconds(b.admitted, now) >= 30.0;
+        const bool a_aging = !a_tiny && seconds(a.progress, now) >= 10.0;
+        const bool b_aging = !b_tiny && seconds(b.progress, now) >= 10.0;
         if (a_aging || b_aging) {
             if (a_aging != b_aging) { return a_aging; }
-            if (a.admitted != b.admitted) { return a.admitted < b.admitted; }
+            if (a.progress != b.progress) { return a.progress < b.progress; }
         }
         const auto priority = [](const Request& r) {
             return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id);
