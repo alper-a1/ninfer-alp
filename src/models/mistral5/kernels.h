@@ -86,7 +86,8 @@ void activate(B* x, int count, cudaStream_t stream);
 // p / routes's.
 template <class G>
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, int routes,
-           cudaStream_t stream, const ExpertRouteBias& held = {});
+           cudaStream_t stream, const ExpertRouteBias& held = {},
+           int* local_ids = nullptr, int local_first = 0, int local_last = 0);
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.
 // `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
 template <class G>
@@ -263,9 +264,10 @@ void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream
 // matrix gives the sums of its BF16 words bit for bit.
 struct Projection {
     Matrix weights{};
-    void* out = nullptr;
-    int rows  = 0;
-    bool fp32 = false;
+    void* out  = nullptr;
+    int rows   = 0;
+    bool fp32  = false;
+    bool relu2 = false;
 };
 
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);

@@ -1499,16 +1499,17 @@ struct Core {
     }
 
     void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
-                bool fp32 = false) {
+                bool fp32 = false, bool relu2 = false) {
         const bool is_head = (&w == &model.head || &w == &model.head_tp[0] || &w == &model.head_tp[1]);
         const int max_n    = is_head ? head_max_n : project_max_n;
         if (n <= max_n && cols % 256 == 0) {
-            const kernels::Projection one{w, out, rows, fp32};
+            const kernels::Projection one{w, out, rows, fp32, relu2};
             kernels::project(&one, 1, x, cols, n, stream);
             return;
         }
         if (integer_layers && !model.dense_tp && !fp32 && rows % 128 == 0 && cols % 512 == 0) {
             integer_linear(w, x, static_cast<B*>(out), rows, cols, n);
+            if (relu2) { kernels::activate(static_cast<B*>(out), n * rows, stream); }
             return;
         }
         const int band = is_head ? kHeadRows : rows;
@@ -1520,6 +1521,7 @@ struct Core {
                         static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)),
                         rows, count, cols, n, fp32);
         }
+        if (relu2 && !fp32) { kernels::activate(static_cast<B*>(out), n * rows, stream); }
     }
 
     // Token t's `rows` products start at value t * stride of `out`. `decoded_words`: w comes from
@@ -1554,11 +1556,11 @@ struct Core {
 
     // Linear projection executed on peer rank 1's dense_stream (caller binds rank 1).
     void peer_linear(Peer& peer, const Matrix& w, const B* x, void* out, int rows, int cols, int n,
-                     bool fp32 = false) {
+                     bool fp32 = false, bool relu2 = false) {
         const bool is_head = (&w == &model.head || &w == &model.head_tp[0] || &w == &model.head_tp[1]);
         const int max_n    = is_head ? head_max_n : project_max_n;
         if (n <= max_n && cols % 256 == 0) {
-            const kernels::Projection one{w, out, rows, fp32};
+            const kernels::Projection one{w, out, rows, fp32, relu2};
             kernels::project(&one, 1, x, cols, n, peer.dense_stream);
             return;
         }
@@ -1592,6 +1594,7 @@ struct Core {
                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
             }
         }
+        if (relu2 && !fp32) { kernels::activate(static_cast<B*>(out), n * rows, peer.dense_stream); }
     }
 
     void peer_linears(Peer& peer, std::span<const kernels::Projection> parts, const B* x, int cols,
@@ -2292,9 +2295,12 @@ struct Core {
                 in, hidden, n);
         const bool biased = delivery && options.expert_route_bias != 0.0F &&
                             (!prompting || options.expert_route_bias_prompts);
+        const bool fuse_local = !place.p && !ranges.empty();
         kernels::route<G>(gate, l.bias, ids, static_cast<float*>(weights.p), n, routes, stream,
                        biased ? delivery->route_bias(std::size_t(l.bank), options.expert_route_bias)
-                              : ExpertRouteBias{});
+                              : ExpertRouteBias{},
+                       fuse_local ? static_cast<int*>(local.p) : nullptr, 0,
+                       fuse_local ? int(ranges[0].second) : 0);
         if (place.p) {
             kernels::map_ids(ids, static_cast<const int*>(place.p) + std::size_t(l.bank) * experts,
                              n * routes, stream);
@@ -2303,8 +2309,10 @@ struct Core {
         if (!ranges.empty()) {
             if (!dense_p2p) { send_experts(l, down, ids, n); }
             held = static_cast<int*>(local.p);
-            ops::gguf::moe_local_experts(ids, n * routes, 0, int(ranges[0].second),
-                                         static_cast<int*>(local.p), stream);
+            if (!fuse_local) {
+                ops::gguf::moe_local_experts(ids, n * routes, 0, int(ranges[0].second),
+                                             static_cast<int*>(local.p), stream);
+            }
         }
         if (delivery && !delivery->fully_resident()) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(latent, n)};
@@ -2391,8 +2399,7 @@ struct Core {
                       cudaEvent_t extra_wait_ev = nullptr) {
         const int dim = l.kind == '-' ? G::mlp : width;
         if (!dense_p2p && !dense_exchange) {
-            linear(l.up, x, tmp, dim, hidden, n);
-            kernels::activate(tmp, n * dim, stream);
+            linear(l.up, x, tmp, dim, hidden, n, false, true);
             linear(l.down, tmp, y, hidden, dim, n);
             return;
         }
@@ -2425,8 +2432,7 @@ struct Core {
                     dense_exchange->receive(1, in_bytes, ds, peer.dense_stream));
             }
             auto* ptmp = static_cast<B*>(peer.dense_tmp.p);
-            peer_linear(peer, l.up_peer, px, ptmp, half, hidden, n);
-            kernels::activate(ptmp, n * half, peer.dense_stream);
+            peer_linear(peer, l.up_peer, px, ptmp, half, hidden, n, false, true);
             void* pout = dense_p2p ? peer.p2p_out.p : dense_exchange->part(1);
             peer_linear(peer, l.down_peer, ptmp, pout, hidden, half, n, use_fp32);
             if (dense_p2p) {
@@ -2444,8 +2450,7 @@ struct Core {
                 dense_exchange->reply(1, out_b, ds, peer.dense_stream);
             }
         }
-        linear(l.up, x, tmp, half, hidden, n);
-        kernels::activate(tmp, n * half, stream);
+        linear(l.up, x, tmp, half, hidden, n, false, true);
         if (use_fp32) {
             auto* y0 = static_cast<float*>(dense_partial_f32.p);
             linear(l.down, tmp, y0, hidden, half, n, true);
@@ -2548,8 +2553,7 @@ struct Core {
                 p2p_wait_down(peer, false);
             }
             B* ptmp = static_cast<B*>(peer.dense_tmp.p);
-            peer_linear(peer, l.up_peer, px, ptmp, half, hidden, n);
-            kernels::activate(ptmp, n * half, peer.dense_stream);
+            peer_linear(peer, l.up_peer, px, ptmp, half, hidden, n, false, true);
             peer_linear(peer, l.down_peer, ptmp, pout, hidden, half, n, use_fp32);
             if (eager_dma) {
                 // Overlap Rank 1 y1 (24 MiB) copy-engine DMA up with Rank 1 MoE compute
@@ -2595,8 +2599,7 @@ struct Core {
 
         // Rank 0 FFN + Rank 0 local routed experts in parallel with Rank 1
         auto* y0 = static_cast<float*>(dense_partial_f32.p);
-        linear(l.up, x, tmp, half, hidden, n);
-        kernels::activate(tmp, n * half, stream);
+        linear(l.up, x, tmp, half, hidden, n, false, true);
         linear(l.down, tmp, use_fp32 ? static_cast<void*>(y0) : static_cast<void*>(y), hidden, half,
                n, use_fp32);
 
