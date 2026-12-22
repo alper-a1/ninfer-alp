@@ -1,6 +1,7 @@
 // The BF16 projections of a few tokens: several matrices with one input in one launch, so that a
 // decode step streams a layer's weights without a launch's ramp for each matrix.
 #include "models/mistral5/device_math.cuh"
+#include "models/mistral5/activation.h"
 
 #include "core/device_launch.h"
 #include "ops/hyper_connection/coded_bf16.cuh"
@@ -223,7 +224,7 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
             const float z = warp_sum(sum[r][t]);
             if (lane || t >= n || first + r >= part.rows) { continue; }
             const std::int64_t at = std::int64_t(t) * part.rows + first + r;
-            const float out_z = part.relu2 ? (z > 0.0f ? z * z : 0.0f) : z;
+            const float out_z = part.relu2 ? relu2(bf16_value(z)) : z;
             if (part.fp32) {
                 static_cast<float*>(part.out)[at] = out_z;
             } else {
@@ -319,7 +320,7 @@ __device__ __forceinline__ void project_rows_chunked(const Projection& part, int
             const float z = warp_sum(sum[r][t]);
             if (lane || t >= n || first + r >= part.rows) { continue; }
             const std::int64_t at = std::int64_t(t) * part.rows + first + r;
-            const float out_z = part.relu2 ? (z > 0.0f ? z * z : 0.0f) : z;
+            const float out_z = part.relu2 ? relu2(bf16_value(z)) : z;
             if (part.fp32) {
                 static_cast<float*>(part.out)[at] = out_z;
             } else {
@@ -581,7 +582,7 @@ __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int
                 const int r   = first + (lane & 1) + (i & 2) + 4 * h;
                 if (tok < n && r < part.rows) {
                     const std::int64_t at = std::int64_t(tok) * part.rows + r;
-                    const float out_v = part.relu2 ? (v > 0.0f ? v * v : 0.0f) : v;
+                    const float out_v = part.relu2 ? relu2(bf16_value(v)) : v;
                     if (part.fp32) {
                         static_cast<float*>(part.out)[at] = out_v;
                     } else {
