@@ -1826,7 +1826,8 @@ struct Core {
     }
 
     // Output-row TP=2 lm_head (verify + MTP draft + perplexity score).
-    void head_linear(const B* x, B* out, int kept, const B* peer_x = nullptr) {
+    void head_linear(const B* x, B* out, int kept, const B* peer_x = nullptr,
+                     bool peer_prelaunched = false) {
         if (!dense_p2p && !dense_exchange) {
             linear(model.head, x, out, vocab, hidden, kept);
             return;
@@ -1841,23 +1842,25 @@ struct Core {
             B* left                  = m == 1 ? yout : static_cast<B*>(head_left.p);
             if (dense_p2p) {
                 Peer& peer = peers[1];
-                if (!peer_x) {
-                    kernels::p2p_push(peer.p2p_in.p, xin, in_b,
-                                      static_cast<unsigned*>(p2p_r0_done.p),
-                                      static_cast<unsigned*>(peer.p2p_flag.p), stream);
-                }
-                {
-                    RankBinding bind(device, 1);
-                    const B* px = peer_x ? (peer_x + std::int64_t(off) * hidden)
-                                         : static_cast<const B*>(peer.p2p_in.p);
+                if (!peer_prelaunched) {
                     if (!peer_x) {
-                        kernels::p2p_wait(static_cast<unsigned*>(peer.p2p_flag.p), peer.dense_stream);
+                        kernels::p2p_push(peer.p2p_in.p, xin, in_b,
+                                          static_cast<unsigned*>(p2p_r0_done.p),
+                                          static_cast<unsigned*>(peer.p2p_flag.p), stream);
                     }
-                    peer_linear(peer, model.head_tp[1], px,
-                                peer.p2p_out.p, half_v, hidden, m);
-                    kernels::p2p_push(p2p_r0_recv.p, peer.p2p_out.p, part_b,
-                                      static_cast<unsigned*>(peer.p2p_done.p),
-                                      static_cast<unsigned*>(p2p_r0_flag.p), peer.dense_stream);
+                    {
+                        RankBinding bind(device, 1);
+                        const B* px = peer_x ? (peer_x + std::int64_t(off) * hidden)
+                                             : static_cast<const B*>(peer.p2p_in.p);
+                        if (!peer_x) {
+                            kernels::p2p_wait(static_cast<unsigned*>(peer.p2p_flag.p),
+                                              peer.dense_stream);
+                        }
+                        peer_linear(peer, model.head_tp[1], px, peer.p2p_out.p, half_v, hidden, m);
+                        kernels::p2p_push(p2p_r0_recv.p, peer.p2p_out.p, part_b,
+                                          static_cast<unsigned*>(peer.p2p_done.p),
+                                          static_cast<unsigned*>(p2p_r0_flag.p), peer.dense_stream);
+                    }
                 }
                 linear(model.head_tp[0], xin, left, half_v, hidden, m);
                 kernels::p2p_wait(static_cast<unsigned*>(p2p_r0_flag.p), stream);
@@ -3149,6 +3152,59 @@ struct Core {
         kernels::draft_cache<G>(a, layer_cache(seq, l.state), at, n, stream);
     }
 
+    // Batched advance_draft across all active sequences in a decode/verify batch: runs ONE
+    // batched d.linear (37.7 MB read once instead of c times) and ONE fused linears({k,v,idx_k}).
+    void advance_draft_batch(Parts parts, const int* ids, const int* at, B* current, B* tmp, int m,
+                             bool image) {
+        const auto& d = *model.mtp;
+        const auto& l = d.layer;
+        B* tmp_in     = tmp;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const Part& part = parts[i];
+            const int from   = part.first;
+            const int count  = parts.size() == 1 ? m : part.n;
+            auto* prior      = last_hidden(*part.sequence);
+            kernels::draft_input<G>(image ? nullptr : (ids + from),
+                                    image ? image_input.p : model.embedding, prior,
+                                    current + std::int64_t(from) * hidden, d.norm_e, d.norm_h,
+                                    tmp_in + std::int64_t(from) * (2 * hidden), count, stream);
+            CUDA_CHECK(cudaMemcpyAsync(prior, current + std::int64_t(from + count - 1) * hidden,
+                                       hidden * sizeof(B), cudaMemcpyDeviceToDevice, stream));
+        }
+        B* projected = tmp_in + std::int64_t(m) * (2 * hidden);
+        B* normed    = projected + std::int64_t(m) * hidden;
+        linear(d.linear, tmp_in, projected, hidden, 2 * hidden, m);
+        kernels::residual_norm<G>(projected, nullptr, nullptr, l.mixer.norm, nullptr, normed, m,
+                                  stream);
+        B* k_all           = projected;
+        B* v_all           = k_all + ((std::int64_t(m) * 256 + 15) / 16 * 16);
+        B* idxk_all        = v_all + ((std::int64_t(m) * 256 + 15) / 16 * 16);
+        const bool indexed = options.max_context > index_top;
+        if (indexed) {
+            const std::array<kernels::Projection, 3> projs{{{l.k, k_all, 256, false},
+                                                            {l.v, v_all, 256, false},
+                                                            {l.idx_k, idxk_all, 128, false}}};
+            linears(projs, normed, hidden, m);
+            kernels::norm(idxk_all, l.idx_k_norm, l.idx_k_bias, idxk_all, 128, m, stream);
+        } else {
+            const std::array<kernels::Projection, 2> projs{
+                {{l.k, k_all, 256, false}, {l.v, v_all, 256, false}}};
+            linears(projs, normed, hidden, m);
+        }
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const Part& part = parts[i];
+            const int from   = part.first;
+            const int count  = parts.size() == 1 ? m : part.n;
+            kernels::Attention a{};
+            a.form     = KvForm::Bf16;
+            a.round_kv = false;
+            a.k        = k_all + std::int64_t(from) * 256;
+            a.v        = v_all + std::int64_t(from) * 256;
+            if (indexed) { a.idx_k = idxk_all + std::int64_t(from) * 128; }
+            kernels::draft_cache<G>(a, layer_cache(*part.sequence, l.state), at + i, count, stream);
+        }
+    }
+
     // Draft step j of `seq`, whose position is in cell j; `limit` is the context after it.
     void draft_step(Sequence& seq, int j, int limit) {
         const auto& d   = *model.mtp;
@@ -3787,7 +3843,8 @@ struct Core {
             const kernels::Read readout{model.readout, model.norm, x};
             if (pending.connection && outputs < n) { connect(residual, {}, n); }
             connect(residual + std::int64_t(row + m - outputs) * 3 * hidden, {readout}, outputs);
-            const B* peer_head_x = nullptr;
+            const B* peer_head_x    = nullptr;
+            bool peer_head_launched = false;
             if (sym_active && kept) {
                 Peer& peer = peers[1];
                 const kernels::Read preadout{peer.sym_readout, peer.sym_norm,
@@ -3795,6 +3852,17 @@ struct Core {
                 if (peer_pending.connection && outputs < n) { peer_connect({}, n); }
                 peer_connect({preadout}, outputs);
                 peer_head_x = static_cast<const B*>(peer.sym_x.p) + (outputs - kept) * hidden;
+                if (dense_p2p && kept <= kernels::projection_tokens) {
+                    RankBinding bind(device, 1);
+                    constexpr int half_v     = vocab / 2;
+                    const std::size_t part_b = std::size_t(kept) * half_v * sizeof(B);
+                    peer_linear(peer, model.head_tp[1], peer_head_x, peer.p2p_out.p, half_v,
+                                hidden, kept);
+                    kernels::p2p_push(p2p_r0_recv.p, peer.p2p_out.p, part_b,
+                                      static_cast<unsigned*>(peer.p2p_done.p),
+                                      static_cast<unsigned*>(p2p_r0_flag.p), peer.dense_stream);
+                    peer_head_launched = true;
+                }
             }
             if (model.mtp) {
                 for (std::size_t i = 0; i < parts.size(); ++i) {
@@ -3806,13 +3874,13 @@ struct Core {
                                                      hidden * sizeof(B), hidden * sizeof(B),
                                                      count - 1, cudaMemcpyDeviceToDevice, stream));
                     }
-                    advance_draft(*part.sequence, ids + row + from, at + row / chunk + i,
-                                  x + from * hidden, tmp, count, image);
                 }
+                advance_draft_batch(parts, ids + row, at + row / chunk, x, tmp, m, image);
             }
             if (kept) {
                 head_linear(x + (outputs - kept) * hidden,
-                            static_cast<B*>(logits.p) + first * vocab, kept, peer_head_x);
+                            static_cast<B*>(logits.p) + first * vocab, kept, peer_head_x,
+                            peer_head_launched);
             }
         }
         if (pending.connection) { connect(residual, {}, n); }
