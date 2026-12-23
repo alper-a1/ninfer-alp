@@ -253,6 +253,7 @@ struct Core {
     static constexpr std::size_t kMaxTogetherGraphs = 256;
     std::vector<DecodeGraphExecutable> graphs, draft_graphs;
     std::unordered_map<std::uint64_t, DecodeGraphExecutable> together_graphs, draft_batch_graphs;
+    std::unordered_map<std::uint32_t, DecodeGraphExecutable> single_slot_graphs, draft_slot_graphs;
     std::uint64_t tg_hits        = 0;
     std::uint64_t tg_captures    = 0;
     std::uint64_t tg_cap_rejects = 0;
@@ -2769,9 +2770,13 @@ struct Core {
                                         static_cast<const int*>(local.p), down, moe_tmp, products0,
                                         routing.p, n, routes, sym_moe_stream, fast_experts);
         } else {
-            held_products(l, *delivery, ExpertDelivery::Call{}, int(ranges[0].second),
+            held_products(l, *delivery, call, int(ranges[0].second),
                           static_cast<const int*>(local.p), down, moe_tmp, products0, routing.p, n,
                           sym_moe_stream);
+        }
+        if (call.cpu && delivery) {
+            kernels::take_rows<G>(call.products, products0, call.cached_ids, call.missing_ids,
+                                  call.cpu, n, routes, sym_moe_stream);
         }
         kernels::p2p_wait(static_cast<unsigned*>(p2p_r0_flag.p), sym_moe_stream);
         kernels::combine_add_norm<G>(l, products0, share, static_cast<const int*>(local.p),
@@ -3105,8 +3110,8 @@ struct Core {
             cudaMemcpyAsync(ids, anchors.data(), sizeof(int) * b, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), sizeof(int) * at.size(),
                                    cudaMemcpyHostToDevice, stream));
-        const bool can_graph = options.cuda_graphs && graphs_valid() && b >= 2 && b <= 4;
-        std::uint64_t base_key = std::uint64_t(b) << 24;
+        const bool can_graph = options.cuda_graphs && b >= 2 && b <= 4;
+        std::uint64_t base_key = (std::uint64_t(b) << 24) | (residency_bits() << 32);
         if (can_graph) {
             for (int i = 0; i < b; ++i) {
                 base_key |= std::uint64_t(slots[i] & 0xFu) << (i * 4);
@@ -3116,7 +3121,7 @@ struct Core {
             if (can_graph) {
                 const std::uint64_t gkey = base_key | (std::uint64_t(j & 0xFFu) << 16);
                 auto it = draft_batch_graphs.find(gkey);
-                if (it == draft_batch_graphs.end() && draft_batch_graphs.size() < 32) {
+                if (it == draft_batch_graphs.end() && draft_batch_graphs.size() < 64) {
                     CUDA_CHECK(ninfer::wait_for_stream(stream));
                     DecodeGraphDefinition def;
                     def.capture(stream, [&] {
@@ -3165,6 +3170,27 @@ struct Core {
         for (int j = 0; j < steps; ++j) {
             if (slot == 0 && graphs_valid() && std::size_t(j) < draft_graphs.size()) {
                 draft_graphs[j].launch(stream);
+            } else if (options.cuda_graphs && std::size_t(j) < options.mtp_tokens) {
+                const std::uint32_t dkey =
+                    (static_cast<std::uint32_t>(residency_bits()) << 12) |
+                    ((slot & 0xFU) << 8) | static_cast<std::uint32_t>(j & 0xFF);
+                auto it = draft_slot_graphs.find(dkey);
+                if (it == draft_slot_graphs.end() && draft_slot_graphs.size() < 32U) {
+                    CUDA_CHECK(ninfer::wait_for_stream(stream));
+                    DecodeGraphDefinition def;
+                    def.capture(stream, [&] {
+                        draft_step(seq, j, int(options.max_context));
+                    });
+                    DecodeGraphExecutable exec;
+                    exec.instantiate(def);
+                    exec.upload(stream);
+                    it = draft_slot_graphs.emplace(dkey, std::move(exec)).first;
+                }
+                if (it != draft_slot_graphs.end()) {
+                    it->second.launch(stream);
+                } else {
+                    draft_step(seq, j, at[j] + 1);
+                }
             } else {
                 draft_step(seq, j, at[j] + 1);
             }
@@ -3260,8 +3286,7 @@ struct Core {
                 }
                 const bool async_moe =
                     l.bank >= 0 && l.kind != '-' && !forked && !ranges.empty() && sym_moe_stream &&
-                    peer.moe_stream && (!delivery || delivery->fully_resident()) &&
-                    (!peer.delivery || peer.delivery->fully_resident());
+                    peer.moe_stream && (!peer.delivery || peer.delivery->fully_resident());
                 bool async_moe_launched = false;
                 if (l.bank >= 0) {
                     connect(residual,
@@ -3271,7 +3296,7 @@ struct Core {
                         fork_experts(l, routed, n);
                     } else {
                         route(l, routed, down, n);
-                        if (async_moe && !call.cpu) {
+                        if (async_moe) {
                             launch_routed_async(l, down, routed, n);
                             async_moe_launched = true;
                         }
@@ -3469,6 +3494,14 @@ struct Core {
         return true;
     }
 
+    std::uint64_t residency_bits() const noexcept {
+        const std::uint64_t r0 = (!delivery || delivery->fully_resident()) ? 1ULL : 0ULL;
+        const std::uint64_t r1 =
+            (peers.size() <= 1 || !peers[1].delivery || peers[1].delivery->fully_resident()) ? 1ULL
+                                                                                              : 0ULL;
+        return r0 | (r1 << 1);
+    }
+
     // The trail slice a verification of `slot` writes inside shared_trail.
     kernels::Trail trail(std::uint32_t slot, std::uint32_t width) {
         auto& s = sequences.at(slot);
@@ -3524,10 +3557,44 @@ struct Core {
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         const int n = int(input.size());
-        if (slot == 0 && graphs_valid() && !first && rows == input.size() &&
-            input.size() <= graphs.size() && (n == 1 || (verifies && !seq.round_replays && seq.trail_offset == 0)) &&
-            seq.next_image == seq.items.size()) {
+        const bool single_graph_ok =
+            options.cuda_graphs && !first && rows == input.size() &&
+            input.size() <= kGraphTokens &&
+            (n == 1 || (verifies && !seq.round_replays && seq.trail_offset == 0)) &&
+            seq.next_image == seq.items.size();
+        if (single_graph_ok && slot == 0 && graphs_valid() && input.size() <= graphs.size()) {
             graphs[n - 1].launch(stream);
+        } else if (single_graph_ok) {
+            const std::uint32_t skey =
+                (static_cast<std::uint32_t>(residency_bits()) << 12) |
+                ((slot & 0xFU) << 8) | static_cast<std::uint32_t>(n & 0xFF);
+            auto it = single_slot_graphs.find(skey);
+            if (it == single_slot_graphs.end() && single_slot_graphs.size() < 64U) {
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                DecodeGraphDefinition def;
+                def.capture(stream, [&] {
+                    run(std::array{Part{&seq, 0, n,
+                                        verifies ? trail(slot, std::uint32_t(n)) : kernels::Trail{}}},
+                        n, int(options.max_context), int(rows), int(first));
+                });
+                DecodeGraphExecutable exec;
+                exec.instantiate(def);
+                exec.upload(stream);
+                it = single_slot_graphs.emplace(skey, std::move(exec)).first;
+            }
+            if (it != single_slot_graphs.end()) {
+                it->second.launch(stream);
+            } else {
+                span_rows = static_cast<float*>(borrowed.p);
+                if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
+                    prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
+                                                          std::size_t(n) * span_row);
+                }
+                run(std::array{Part{&seq, 0, n, verifies ? trail(slot, std::uint32_t(n)) : kernels::Trail{}}}, n,
+                    int(seq.position) + n, int(rows), int(first));
+                span_rows      = nullptr;
+                prompt_scratch = nullptr;
+            }
         } else {
             span_rows = static_cast<float*>(borrowed.p);
             if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
@@ -3591,12 +3658,13 @@ struct Core {
             for (int j = 0; j < count; ++j) {
                 if (parts[j].sequence->round_replays) { any_replay = true; }
             }
-            const bool can_graph = options.cuda_graphs && graphs_valid() && row == 0 &&
+            const bool can_graph = options.cuda_graphs && row == 0 &&
                                    count >= 2 && count <= 4 && n <= kernels::projection_tokens &&
                                    !any_replay;
             if (can_graph) {
                 std::uint64_t gkey = (std::uint64_t(count) << 56) |
-                                     (std::uint64_t(verifies ? 1 : 0) << 55);
+                                     (std::uint64_t(verifies ? 1 : 0) << 55) |
+                                     (residency_bits() << 52);
                 for (int j = 0; j < count; ++j) {
                     const std::uint64_t sidx =
                         std::uint64_t(parts[j].sequence - sequences.data()) & 0x7ULL;
@@ -3947,14 +4015,14 @@ void Executor::warm_up() {
                 }
                 for (std::uint32_t b = 2U; b <= max_b; ++b) {
                     std::array<typename Run::Part, kernels::projection_tokens> parts{};
-                    std::uint64_t draft_base = std::uint64_t(b) << 24;
+                    std::uint64_t draft_base = (std::uint64_t(b) << 24) | (p.residency_bits() << 32);
                     for (std::uint32_t i = 0; i < b; ++i) {
                         parts[i] = {&p.sequences[i], int(i), 1, {}};
                         draft_base |= std::uint64_t(i & 0xFU) << (i * 4U);
                     }
                     for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
                         const std::uint64_t gkey = draft_base | (std::uint64_t(j & 0xFFU) << 16);
-                        if (p.draft_batch_graphs.size() < 32U && !p.draft_batch_graphs.contains(gkey)) {
+                        if (p.draft_batch_graphs.size() < 64U && !p.draft_batch_graphs.contains(gkey)) {
                             p.draft_batch_graphs.emplace(gkey, record([&] {
                                 p.draft_step_batch(typename Run::Parts(parts).first(b), int(b), int(j), limit);
                             }));
@@ -3962,7 +4030,7 @@ void Executor::warm_up() {
                     }
                     // Non-verifying w=1 together graph
                     {
-                        std::uint64_t gkey = std::uint64_t(b) << 56;
+                        std::uint64_t gkey = (std::uint64_t(b) << 56) | (p.residency_bits() << 52);
                         for (std::uint32_t i = 0; i < b; ++i) {
                             p.sequences[i].trail_offset  = 0;
                             p.sequences[i].round_replays = false;
@@ -3981,7 +4049,7 @@ void Executor::warm_up() {
                     for (std::uint32_t w = 2U; w <= max_w; ++w) {
                         const std::size_t need = std::size_t(w - 1U);
                         if (need * b > p.shared_trail_rows) { break; }
-                        std::uint64_t gkey = (std::uint64_t(b) << 56) | (1ULL << 55);
+                        std::uint64_t gkey = (std::uint64_t(b) << 56) | (1ULL << 55) | (p.residency_bits() << 52);
                         std::size_t cursor = 0;
                         int row = 0;
                         for (std::uint32_t i = 0; i < b; ++i) {
