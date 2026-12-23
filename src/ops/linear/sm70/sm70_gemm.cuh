@@ -68,4 +68,30 @@ void product(const __half* x16, const Saturation& saturation, std::int32_t token
     }
 }
 
+// Same as product() when `weights` is already decoded to FP16 [rows][k] in device memory: skips
+// the unused FP16 weight slab buffer so all of `plane_bytes` serves the FP32 output plane.
+template <class Epilogue>
+void product_predecoded(const __half* x16, const Saturation& saturation, std::int32_t tokens,
+                        const __half* weights, std::int32_t rows, std::int32_t k,
+                        const Epilogue& epilogue, void* plane_scratch, std::size_t plane_bytes,
+                        cudaStream_t stream) {
+    const std::size_t row_bytes_f32 = static_cast<std::size_t>(tokens) * sizeof(float);
+    const std::size_t max_rows      = plane_bytes / row_bytes_f32;
+    const std::size_t aligned_rows  = max_rows >= 128 ? (max_rows / 128 * 128) : max_rows;
+    const std::int32_t slab =
+        static_cast<std::int32_t>(std::min<std::size_t>(rows, std::max<std::size_t>(1, aligned_rows)));
+    auto* plane            = static_cast<float*>(plane_scratch);
+    constexpr int kThreads = 256;
+    for (std::int32_t row0 = 0; row0 < rows; row0 += slab) {
+        const std::int32_t count = std::min(slab, rows - row0);
+        const __half* w_slab     = weights + static_cast<std::size_t>(row0) * k;
+        gemm(w_slab, count, k, x16, tokens, plane, count, stream);
+        const dim3 grid(static_cast<unsigned>((count + kThreads - 1) / kThreads),
+                        static_cast<unsigned>(std::min<std::int32_t>(tokens, 65535)));
+        epilogue_kernel<Epilogue><<<grid, kThreads, 0, stream>>>(plane, w_slab, saturation, count,
+                                                                  tokens, row0, epilogue);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 } // namespace ninfer::ops::detail::sm70

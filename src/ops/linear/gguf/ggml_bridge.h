@@ -371,7 +371,7 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
                         cudaStream_t stream);
 void moe_matrix_product_mxfp4_bf16(const MoeTable& table, const MoeRouting& routing, int max_active,
                                    int pairs, const void* activation, __nv_bfloat16* out,
-                                   bool relu2, cudaStream_t stream);
+                                   bool relu2, cudaStream_t stream, int expected_pairs = 0);
 // Column c of the activation is x column routing.sorted[c] / column_group, in the layout of the
 // type's scale/sum schedule (matrix_activation_layout), zero past k up to a whole 256-value step.
 // On a device that runs sm_70 code, which has no integer tensor cores, the activation is instead

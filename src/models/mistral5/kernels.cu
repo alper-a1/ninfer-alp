@@ -167,18 +167,21 @@ __global__ void half_kernel(const unsigned* from, unsigned* to, std::int64_t wor
     }
 }
 
-// A wide product's value of row r and token t: FP32, or rounded to BF16.
+// A wide product's value of row r and token t: FP32, or rounded to BF16 (with optional fused
+// clamped relu2 matching activate_kernel bit-for-bit).
 struct Store {
     void* y;
     int stride;
     bool fp32;
+    bool apply_relu2 = false;
 
     __device__ void operator()(int r, int t, float v) const {
         const std::int64_t at = std::int64_t(t) * stride + r;
         if (fp32) {
             static_cast<float*>(y)[at] = v;
         } else {
-            static_cast<B*>(y)[at] = __float2bfloat16_rn(v);
+            const float out_v      = apply_relu2 ? relu2(bf16_value(v)) : v;
+            static_cast<B*>(y)[at] = __float2bfloat16_rn(out_v);
         }
     }
 };
@@ -769,23 +772,71 @@ void to_half(B* words, std::int64_t values, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int stride, int rows,
-                 int cols, int n, bool fp32, void* space, cudaStream_t stream) {
+bool linear_fp16_fits_single(int rows, int cols, int n, bool half_weights) {
     namespace sm70              = ops::detail::sm70;
     constexpr std::size_t bytes = std::size_t(product_space) * sizeof(float);
-    const std::size_t slab      = std::size_t(sm70::slab_rows(rows, cols));
+    const std::size_t act_bytes = sm70::activation_bytes(cols, n);
+    if (half_weights) {
+        const std::size_t min_rows = std::min<std::size_t>(rows, 128);
+        return act_bytes + min_rows * std::size_t(n) * sizeof(float) <= bytes;
+    }
+    return act_bytes + sm70::slab_bytes(rows, cols, n) <= bytes;
+}
+
+void convert_activation_fp16(const B* x, int cols, int n, void* space, cudaStream_t stream) {
+    ops::detail::sm70::convert_activation(x, cols, n, static_cast<__half*>(space), stream);
+}
+
+void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int stride, int rows,
+                 int cols, int n, bool fp32, void* space, cudaStream_t stream, bool relu2,
+                 bool x_preconverted) {
+    namespace sm70              = ops::detail::sm70;
+    constexpr std::size_t bytes = std::size_t(product_space) * sizeof(float);
+    const std::size_t act_bytes = sm70::activation_bytes(cols, n);
+    if (half_weights && act_bytes + std::min<std::size_t>(rows, 128) * std::size_t(n) * sizeof(float) <= bytes) {
+        auto* x16  = static_cast<__half*>(space);
+        void* rest = static_cast<std::byte*>(space) + act_bytes;
+        if (!x_preconverted) { sm70::convert_activation(x, cols, n, x16, stream); }
+        const sm70::Saturation saturation{x, sm70::beyond_columns(x16, cols, n), cols};
+        const Store store{y, stride, fp32, relu2 && !fp32};
+        sm70::product_predecoded(x16, saturation, n, static_cast<const __half*>(weights), rows,
+                                 cols, store, rest, bytes - act_bytes, stream);
+        return;
+    }
+    if (!half_weights && act_bytes + sm70::slab_bytes(rows, cols, n) <= bytes) {
+        auto* x16     = static_cast<__half*>(space);
+        void* rest    = static_cast<std::byte*>(space) + act_bytes;
+        const auto* w = static_cast<const unsigned*>(weights);
+        const auto half = [&](int row0, int count, __half* to) {
+            const std::int64_t words = std::int64_t(count) * cols / 2;
+            const int blocks         = int(std::min<std::int64_t>((words + 255) / 256, 4096));
+            half_kernel<<<blocks, 256, 0, stream>>>(w + std::int64_t(row0) * cols / 2,
+                                                    reinterpret_cast<unsigned*>(to), words);
+            CUDA_CHECK(cudaGetLastError());
+            return static_cast<const __half*>(to);
+        };
+        if (!x_preconverted) { sm70::convert_activation(x, cols, n, x16, stream); }
+        const sm70::Saturation saturation{x, sm70::beyond_columns(x16, cols, n), cols};
+        const Store store{y, stride, fp32, relu2 && !fp32};
+        sm70::product(x16, saturation, n, rows, cols, half, store, rest, stream);
+        return;
+    }
+    const std::size_t slab = std::size_t(sm70::slab_rows(rows, cols));
     // A tile of tokens: its FP16 inputs and their flags, a slab of FP16 weights and the slab's FP32
     // products fit in `space`.
     const std::size_t token = std::size_t(cols) * sizeof(__half) + sizeof(std::uint32_t) +
                               slab * sizeof(float);
     int tokens = int(std::min<std::size_t>(
-        n, (bytes - slab * cols * sizeof(__half) - 1024) / token));
+        n, (bytes - (half_weights ? 0 : slab * cols * sizeof(__half)) - 1024) / token));
     while (tokens > 1 &&
-           sm70::activation_bytes(cols, tokens) + sm70::slab_bytes(rows, cols, tokens) > bytes) {
+           sm70::activation_bytes(cols, tokens) +
+                   (half_weights ? std::min<std::size_t>(rows, 128) * std::size_t(tokens) * sizeof(float)
+                                 : sm70::slab_bytes(rows, cols, tokens)) >
+               bytes) {
         --tokens;
     }
-    auto* x16  = static_cast<__half*>(space);
-    void* rest = static_cast<std::byte*>(space) + sm70::activation_bytes(cols, tokens);
+    auto* x16     = static_cast<__half*>(space);
+    void* rest    = static_cast<std::byte*>(space) + sm70::activation_bytes(cols, tokens);
     const auto* w = static_cast<const unsigned*>(weights);
     const auto half = [&](int row0, int count, __half* to) {
         if (half_weights) {
@@ -805,8 +856,15 @@ void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int str
         const sm70::Saturation saturation{xt, sm70::beyond_columns(x16, cols, m), cols};
         const Store store{static_cast<std::byte*>(y) +
                               std::int64_t(t) * stride * (fp32 ? sizeof(float) : sizeof(B)),
-                          stride, fp32};
-        sm70::product(x16, saturation, m, rows, cols, half, store, rest, stream);
+                          stride, fp32, relu2 && !fp32};
+        if (half_weights) {
+            const std::size_t ab = sm70::activation_bytes(cols, m);
+            sm70::product_predecoded(x16, saturation, m, static_cast<const __half*>(weights), rows,
+                                     cols, store, static_cast<std::byte*>(space) + ab, bytes - ab,
+                                     stream);
+        } else {
+            sm70::product(x16, saturation, m, rows, cols, half, store, rest, stream);
+        }
     }
 }
 

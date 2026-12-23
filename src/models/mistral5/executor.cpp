@@ -1506,7 +1506,7 @@ struct Core {
     }
 
     void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
-                bool fp32 = false, bool relu2 = false) {
+                bool fp32 = false, bool relu2 = false, bool x_preconverted = false) {
         const bool is_head = (&w == &model.head || &w == &model.head_tp[0] || &w == &model.head_tp[1]);
         const int max_n    = is_head ? head_max_n : project_max_n;
         if (n <= max_n && cols % 256 == 0) {
@@ -1519,25 +1519,26 @@ struct Core {
             if (relu2) { kernels::activate(static_cast<B*>(out), n * rows, stream); }
             return;
         }
-        const int band = is_head ? kHeadRows : rows;
+        const int band       = is_head ? kHeadRows : rows;
+        const bool fuse_relu = fp16 && relu2 && !fp32;
         for (int first = 0; first < rows; first += band) {
             const int count = std::min(band, rows - first);
             Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
             if (w.encoded()) { weights = words_of(w, first, count, cols); }
             wide_linear(weights, w.encoded(), x,
                         static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)),
-                        rows, count, cols, n, fp32);
+                        rows, count, cols, n, fp32, fuse_relu, x_preconverted);
         }
-        if (relu2 && !fp32) { kernels::activate(static_cast<B*>(out), n * rows, stream); }
+        if (relu2 && !fp32 && !fuse_relu) { kernels::activate(static_cast<B*>(out), n * rows, stream); }
     }
 
     // Token t's `rows` products start at value t * stride of `out`. `decoded_words`: w comes from
     // words_of(), in FP16 where fp16 holds.
     void wide_linear(Weight w, bool decoded_words, const B* x, void* out, int stride, int rows,
-                     int cols, int n, bool fp32) {
+                     int cols, int n, bool fp32, bool relu2 = false, bool x_preconverted = false) {
         if (fp16) {
             kernels::linear_fp16(w, decoded_words, x, out, stride, rows, cols, n, fp32,
-                                 products32.p, stream);
+                                 products32.p, stream, relu2, x_preconverted);
             return;
         }
         if (!tensor_cores) {
@@ -1552,18 +1553,31 @@ struct Core {
                                 CUBLAS_GEMM_DEFAULT));
     }
 
-    // Several matrices over one input: in one launch for a few tokens.
+    // Several matrices over one input: in one launch for a few tokens; on Volta/Turing wide calls,
+    // convert x -> FP16 once and share across every matrix in `parts`.
     void linears(std::span<const kernels::Projection> parts, const B* x, int cols, int n) {
         if (n <= project_max_n) {
             kernels::project(parts.data(), int(parts.size()), x, cols, n, stream);
             return;
         }
-        for (const auto& p : parts) { linear(p.weights, x, p.out, p.rows, cols, n, p.fp32); }
+        bool share_x16 = fp16 && parts.size() > 1 && !integer_layers;
+        if (share_x16) {
+            for (const auto& p : parts) {
+                if (!kernels::linear_fp16_fits_single(p.rows, cols, n, p.weights.encoded())) {
+                    share_x16 = false;
+                    break;
+                }
+            }
+        }
+        if (share_x16) { kernels::convert_activation_fp16(x, cols, n, products32.p, stream); }
+        for (const auto& p : parts) {
+            linear(p.weights, x, p.out, p.rows, cols, n, p.fp32, p.relu2, share_x16);
+        }
     }
 
     // Linear projection executed on peer rank 1's dense_stream (caller binds rank 1).
     void peer_linear(Peer& peer, const Matrix& w, const B* x, void* out, int rows, int cols, int n,
-                     bool fp32 = false, bool relu2 = false) {
+                     bool fp32 = false, bool relu2 = false, bool x_preconverted = false) {
         const bool is_head = (&w == &model.head || &w == &model.head_tp[0] || &w == &model.head_tp[1]);
         const int max_n    = is_head ? head_max_n : project_max_n;
         if (n <= max_n && cols % 256 == 0) {
@@ -1571,7 +1585,8 @@ struct Core {
             kernels::project(&one, 1, x, cols, n, peer.dense_stream);
             return;
         }
-        const int band = is_head ? kHeadRows : rows;
+        const int band       = is_head ? kHeadRows : rows;
+        const bool fuse_relu = fp16 && relu2 && !fp32;
         for (int first = 0; first < rows; first += band) {
             const int count = std::min(band, rows - first);
             Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
@@ -1588,7 +1603,8 @@ struct Core {
                 static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B));
             if (fp16) {
                 kernels::linear_fp16(weights, w.encoded(), x, dst_out, rows, count, cols, n, fp32,
-                                     peer.dense_products32.p, peer.dense_stream);
+                                     peer.dense_products32.p, peer.dense_stream, fuse_relu,
+                                     x_preconverted);
             } else if (!tensor_cores) {
                 kernels::linear_fp32(weights, x, dst_out, rows, count, cols, n, fp32,
                                      static_cast<float*>(peer.dense_products32.p),
@@ -1601,7 +1617,9 @@ struct Core {
                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
             }
         }
-        if (relu2 && !fp32) { kernels::activate(static_cast<B*>(out), n * rows, peer.dense_stream); }
+        if (relu2 && !fp32 && !fuse_relu) {
+            kernels::activate(static_cast<B*>(out), n * rows, peer.dense_stream);
+        }
     }
 
     void peer_linears(Peer& peer, std::span<const kernels::Projection> parts, const B* x, int cols,
@@ -1610,8 +1628,22 @@ struct Core {
             kernels::project(parts.data(), int(parts.size()), x, cols, n, peer.dense_stream);
             return;
         }
+        bool share_x16 = fp16 && parts.size() > 1;
+        if (share_x16) {
+            for (const auto& pt : parts) {
+                if (!kernels::linear_fp16_fits_single(pt.rows, cols, n, pt.weights.encoded())) {
+                    share_x16 = false;
+                    break;
+                }
+            }
+        }
+        if (share_x16) {
+            kernels::convert_activation_fp16(x, cols, n, peer.dense_products32.p,
+                                             peer.dense_stream);
+        }
         for (const auto& pt : parts) {
-            peer_linear(peer, pt.weights, x, pt.out, pt.rows, cols, n, pt.fp32);
+            peer_linear(peer, pt.weights, x, pt.out, pt.rows, cols, n, pt.fp32, pt.relu2,
+                        share_x16);
         }
     }
 

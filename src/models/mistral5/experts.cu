@@ -807,7 +807,9 @@ void volta_experts(const void* const* table, int count, const ops::gguf::MoeRout
                                        .row_bytes = std::int64_t(k / 32 * kBlock),
                                        .rows      = rows,
                                        .k         = k};
-        ops::gguf::moe_matrix_product_mxfp4_bf16(bank, r, slots, pairs, space, out, Up, stream);
+        const int expected = std::max(1, int(std::int64_t(pairs) * count / mistral5::experts));
+        ops::gguf::moe_matrix_product_mxfp4_bf16(bank, r, slots, pairs, space, out, Up, stream,
+                                                 expected);
     };
     product.template operator()<true>(table, width, latent, input, intermediate);
     product.template operator()<false>(table + 3 * count, latent, width, intermediate, products);

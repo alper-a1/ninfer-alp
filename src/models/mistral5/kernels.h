@@ -77,7 +77,10 @@ void to_half(B* words, std::int64_t values, cudaStream_t stream);
 // its absolute precision (2^-25); inputs beyond its range add back in FP32 what saturation took.
 // Columns are even.
 void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int stride, int rows,
-                 int cols, int n, bool fp32, void* space, cudaStream_t stream);
+                 int cols, int n, bool fp32, void* space, cudaStream_t stream, bool relu2 = false,
+                 bool x_preconverted = false);
+bool linear_fp16_fits_single(int rows, int cols, int n, bool half_weights);
+void convert_activation_fp16(const B* x, int cols, int n, void* space, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 // The `routes` experts of each token (`selected` as trained, up to most_selected with
 // --experts-per-token) by score (Flash: by logit) and bias, weighted by their scores over the

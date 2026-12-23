@@ -256,7 +256,7 @@ template <ggml_type type>
 void moe_matrix_sm70_bf16_launch(const void* const* experts, std::int64_t row_bytes, int rows,
                                  int k, int k_padded, const MoeRouting& routing, int max_active,
                                  int pairs, const void* activation, __nv_bfloat16* out, bool relu2,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, int expected_pairs) {
     using D = vec::Decoder<type>;
     if (rows <= 0 || rows % 32 != 0 || k % D::kBlockElems != 0 || k_padded % sm70::kStep != 0 ||
         k_padded < k || row_bytes % D::kBlockBytes != 0 ||
@@ -288,7 +288,8 @@ void moe_matrix_sm70_bf16_launch(const void* const* experts, std::int64_t row_by
         }
         check(cudaGetLastError(), "moe matrix product bf16 (sm_70) launch");
     };
-    const int average = (pairs + max_active - 1) / max_active;
+    const int avg_pairs = expected_pairs > 0 ? expected_pairs : pairs;
+    const int average   = (avg_pairs + max_active - 1) / max_active;
     if (average <= 16) { return launch.template operator()<16>(); }
     if (average <= 32) { return launch.template operator()<32>(); }
     launch.template operator()<64>();
