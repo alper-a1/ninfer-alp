@@ -222,6 +222,7 @@ struct Core {
         std::unique_ptr<WorkspaceArena> head_space;
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+    std::vector<std::vector<std::vector<std::uint32_t>>> host_owners;
     std::vector<Peer> peers; // by rank; rank 0's is unused
     std::unique_ptr<ExpertParallelExchange> exchange;
     std::unique_ptr<ExpertParallelExchange> dense_exchange;
@@ -936,7 +937,7 @@ struct Core {
         }
         if (!m.banks.empty()) {
             const std::uint32_t held = ranges.empty() ? experts : ranges[0].second;
-            std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, held);
+            std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, 0, held);
             ExpertDeliveryOptions transport;
             transport.pair_capacity = options.prefill_chunk * routes;
             transport.top_k         = routes;
@@ -983,7 +984,7 @@ struct Core {
                 RankContext rank   = device.rank(r);
                 rank.stream        = peers[r].stream;
                 peers[r].delivery  = std::make_unique<ExpertDelivery>(
-                    rank, m.files, delivery_sources(ranges[r].first, ranges[r].second), peer);
+                    rank, m.files, delivery_sources(r, ranges[r].first, ranges[r].second), peer);
             }
         }
     }
@@ -1069,15 +1070,26 @@ struct Core {
     Core(const Core&)            = delete;
     Core& operator=(const Core&) = delete;
 
-    // The banks' experts [first, last) of every layer: one device's delivery sources.
-    std::vector<ExpertDeliveryLayer> delivery_sources(std::uint32_t first,
+    // One device's delivery sources: either bandwidth-balanced `host_owners[bank][rank]` or the
+    // contiguous expert slice [first, last) of every layer.
+    std::vector<ExpertDeliveryLayer> delivery_sources(std::size_t rank, std::uint32_t first,
                                                       std::uint32_t last) const {
         std::vector<ExpertDeliveryLayer> sources;
-        for (const auto& bank : model.banks) {
+        sources.reserve(model.banks.size());
+        for (std::size_t b = 0; b < model.banks.size(); ++b) {
+            const auto& bank = model.banks[b];
             ExpertDeliveryLayer layer;
             layer.aliases = bank.delivery.aliases;
-            layer.experts.assign(bank.delivery.experts.begin() + first,
-                                 bank.delivery.experts.begin() + last);
+            if (!host_owners.empty()) {
+                const auto& held = host_owners[b][rank];
+                layer.experts.reserve(held.size());
+                for (const std::uint32_t e : held) {
+                    layer.experts.push_back(bank.delivery.experts[e]);
+                }
+            } else {
+                layer.experts.assign(bank.delivery.experts.begin() + first,
+                                     bank.delivery.experts.begin() + last);
+            }
             sources.push_back(std::move(layer));
         }
         return sources;
@@ -1289,21 +1301,101 @@ struct Core {
     // A placement whose ranks hold other than consecutive experts: every expert's position in the
     // order of each rank's experts in turn, which route() numbers the routes by.
     void plan_place() {
-        std::vector<int> order(model.owners.size() * experts);
-        bool plain = true;
-        for (std::size_t bank = 0; bank < model.owners.size(); ++bank) {
-            for (std::size_t r = 0; r < model.owners[bank].size(); ++r) {
-                const auto& held = model.owners[bank][r];
-                for (std::size_t j = 0; j < held.size(); ++j) {
-                    const auto at = model.ends[r] + j;
-                    order[bank * experts + held[j]] = int(at);
-                    plain &= held[j] == at;
+        if (!model.owners.empty()) {
+            std::vector<int> order(model.owners.size() * experts);
+            bool plain = true;
+            for (std::size_t bank = 0; bank < model.owners.size(); ++bank) {
+                for (std::size_t r = 0; r < model.owners[bank].size(); ++r) {
+                    const auto& held = model.owners[bank][r];
+                    for (std::size_t j = 0; j < held.size(); ++j) {
+                        const auto at = model.ends[r] + j;
+                        order[bank * experts + held[j]] = int(at);
+                        plain &= held[j] == at;
+                    }
                 }
             }
+            if (plain) { return; }
+            place = DeviceBuffer(order.size() * sizeof(int));
+            CUDA_CHECK(cudaMemcpy(place.p, order.data(), place.bytes, cudaMemcpyHostToDevice));
+            return;
         }
-        if (plain) { return; }
+        const char* no_hb = std::getenv("NINFER_MISTRAL5_NO_HEAT_BALANCE");
+        if (no_hb && no_hb[0] == '1') { return; }
+        if (model.banks.empty() || ranges.size() != 2 || !options.profile ||
+            options.profile->size() != model.banks.size() || options.expert_route_bias != 0.0F) {
+            return;
+        }
+        auto bw = rank_copy_bandwidth(device);
+        if (bw.size() < 2 || bw[0] <= 0.0 || bw[1] <= 0.0) { bw = {1.0, 1.0}; }
+        const std::uint32_t n0 = ranges[0].second - ranges[0].first;
+        const std::uint32_t n1 = ranges[1].second - ranges[1].first;
+        if (n0 + n1 != std::uint32_t(experts) || n0 == 0 || n1 == 0) { return; }
+        host_owners.assign(model.banks.size(), std::vector<std::vector<std::uint32_t>>(2));
+        std::vector<int> order(model.banks.size() * experts);
+        double sum_heat0 = 0.0, sum_heat1 = 0.0;
+        for (std::size_t bank = 0; bank < model.banks.size(); ++bank) {
+            const auto& counts = (*options.profile)[bank];
+            double total       = 0.0;
+            if (counts.size() == std::size_t(experts)) {
+                for (const std::uint64_t c : counts) { total += double(c); }
+            }
+            auto& r0 = host_owners[bank][0];
+            auto& r1 = host_owners[bank][1];
+            if (total <= 0.0) {
+                r0.resize(n0);
+                r1.resize(n1);
+                std::iota(r0.begin(), r0.end(), 0U);
+                std::iota(r1.begin(), r1.end(), n0);
+            } else {
+                std::vector<double> act(experts);
+                std::vector<std::uint32_t> idx(experts);
+                std::iota(idx.begin(), idx.end(), 0U);
+                for (int e = 0; e < experts; ++e) {
+                    const double p = std::min(1.0, double(routes) * double(counts[e]) / total);
+                    act[e]         = 1.0 - std::pow(1.0 - p, 8.0);
+                }
+                std::stable_sort(idx.begin(), idx.end(),
+                                 [&](std::uint32_t a, std::uint32_t b) { return act[a] > act[b]; });
+                r0.reserve(n0);
+                r1.reserve(n1);
+                double w0 = 0.0, w1 = 0.0;
+                for (const std::uint32_t e : idx) {
+                    if (r0.size() == n0) {
+                        r1.push_back(e);
+                        w1 += act[e];
+                    } else if (r1.size() == n1) {
+                        r0.push_back(e);
+                        w0 += act[e];
+                    } else if (w0 / bw[0] <= w1 / bw[1]) {
+                        r0.push_back(e);
+                        w0 += act[e];
+                    } else {
+                        r1.push_back(e);
+                        w1 += act[e];
+                    }
+                }
+                std::sort(r0.begin(), r0.end());
+                std::sort(r1.begin(), r1.end());
+                for (const std::uint32_t e : r0) { sum_heat0 += double(counts[e]) / total; }
+                for (const std::uint32_t e : r1) { sum_heat1 += double(counts[e]) / total; }
+            }
+            for (std::size_t j = 0; j < r0.size(); ++j) {
+                order[bank * experts + r0[j]] = int(ranges[0].first + j);
+            }
+            for (std::size_t j = 0; j < r1.size(); ++j) {
+                order[bank * experts + r1[j]] = int(ranges[1].first + j);
+            }
+        }
         place = DeviceBuffer(order.size() * sizeof(int));
         CUDA_CHECK(cudaMemcpy(place.p, order.data(), place.bytes, cudaMemcpyHostToDevice));
+        const double denom = sum_heat0 + sum_heat1;
+        if (denom > 0.0) {
+            std::fprintf(stderr,
+                         "[alp-sm70-opt] Mistral 5 bandwidth-balanced host expert placement: "
+                         "rank0=%u (%.1f%% heat, bw=%.0f), rank1=%u (%.1f%% heat, bw=%.0f)\n",
+                         n0, 100.0 * sum_heat0 / denom, bw[0], n1, 100.0 * sum_heat1 / denom,
+                         bw[1]);
+        }
     }
 
     struct Rows {
@@ -2410,24 +2502,19 @@ struct Core {
                 in, hidden, n);
         const bool biased = delivery && options.expert_route_bias != 0.0F &&
                             (!prompting || options.expert_route_bias_prompts);
-        const bool fuse_local = !place.p && !ranges.empty();
+        const bool fuse_local = !ranges.empty();
+        const int* id_map     = place.p ? static_cast<const int*>(place.p) +
+                                              std::size_t(l.bank) * experts
+                                        : nullptr;
         kernels::route<G>(gate, l.bias, ids, static_cast<float*>(weights.p), n, routes, stream,
-                       biased ? delivery->route_bias(std::size_t(l.bank), options.expert_route_bias)
-                              : ExpertRouteBias{},
-                       fuse_local ? static_cast<int*>(local.p) : nullptr, 0,
-                       fuse_local ? int(ranges[0].second) : 0);
-        if (place.p) {
-            kernels::map_ids(ids, static_cast<const int*>(place.p) + std::size_t(l.bank) * experts,
-                             n * routes, stream);
-        }
+                          biased ? delivery->route_bias(std::size_t(l.bank), options.expert_route_bias)
+                                 : ExpertRouteBias{},
+                          fuse_local ? static_cast<int*>(local.p) : nullptr, 0,
+                          fuse_local ? int(ranges[0].second) : 0, id_map);
         const int* held = ids;
         if (!ranges.empty()) {
             if (!dense_p2p) { send_experts(l, down, ids, n); }
             held = static_cast<int*>(local.p);
-            if (!fuse_local) {
-                ops::gguf::moe_local_experts(ids, n * routes, 0, int(ranges[0].second),
-                                             static_cast<int*>(local.p), stream);
-            }
         }
         if (delivery && !delivery->fully_resident()) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(latent, n)};
@@ -4368,9 +4455,19 @@ void Executor::warm_up() {
             std::optional<ExpertRouteCounts> slice;
             if (profile) {
                 slice.emplace();
-                for (const auto& layer : *profile) {
-                    slice->emplace_back(layer.begin() + p.ranges[r].first,
-                                        layer.begin() + p.ranges[r].second);
+                for (std::size_t b = 0; b < profile->size(); ++b) {
+                    const auto& layer = (*profile)[b];
+                    if (!p.host_owners.empty() && b < p.host_owners.size()) {
+                        std::vector<std::uint64_t> row;
+                        row.reserve(p.host_owners[b][r].size());
+                        for (const std::uint32_t e : p.host_owners[b][r]) {
+                            row.push_back(layer[e]);
+                        }
+                        slice->push_back(std::move(row));
+                    } else {
+                        slice->emplace_back(layer.begin() + p.ranges[r].first,
+                                            layer.begin() + p.ranges[r].second);
+                    }
                 }
             }
             RankBinding bind(p.device, r);

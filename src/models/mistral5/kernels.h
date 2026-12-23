@@ -90,7 +90,8 @@ void activate(B* x, int count, cudaStream_t stream);
 template <class G>
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, int routes,
            cudaStream_t stream, const ExpertRouteBias& held = {},
-           int* local_ids = nullptr, int local_first = 0, int local_last = 0);
+           int* local_ids = nullptr, int local_first = 0, int local_last = 0,
+           const int* id_map = nullptr);
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.
 // `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
 template <class G>

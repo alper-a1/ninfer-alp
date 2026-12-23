@@ -297,7 +297,7 @@ __global__ void activate_kernel(B* x, int count) {
 template <class G>
 __global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights,
                              ExpertRouteBias held, int routes, int* local_ids, int local_first,
-                             int local_last) {
+                             int local_last, const int* id_map) {
     int t = blockIdx.x, i = threadIdx.x;
     const float logit = logits[t * experts + i];
     float p           = sigmoid(logit);
@@ -323,8 +323,12 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
         float sum = 0;
         for (int k = 0; k < routes; ++k) { sum += prob[k]; }
         weights[t * routes + i] = prob[i] * (3.16f / fmaxf(sum, FLT_MIN));
+        int id                  = ids[t * routes + i];
+        if (id_map) {
+            id                  = id_map[id];
+            ids[t * routes + i] = id;
+        }
         if (local_ids) {
-            const int id = ids[t * routes + i];
             local_ids[t * routes + i] =
                 (id >= local_first && id < local_last) ? (id - local_first) : -1;
         }
@@ -1003,10 +1007,10 @@ void activate(B* x, int count, cudaStream_t stream) {
 template <class G>
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, int routes,
            cudaStream_t stream, const ExpertRouteBias& held, int* local_ids, int local_first,
-           int local_last) {
+           int local_last, const int* id_map) {
     route_kernel<G><<<n, experts, 0, stream>>>(logits, static_cast<const float*>(bias), ids,
                                                weights, held, routes, local_ids, local_first,
-                                               local_last);
+                                               local_last, id_map);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1562,7 +1566,7 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
                                                  const Read*, int, int, const unsigned*,          \
                                                  unsigned, cudaStream_t);                         \
     template void route<G>(const float*, Weight, int*, float*, int, int, cudaStream_t,            \
-                           const ExpertRouteBias&, int*, int, int);                               \
+                           const ExpertRouteBias&, int*, int, int, const int*);                   \
     template void moe<G>(const Layer&, const void* const*, const int*, const float*, const B*,    \
                          B*, B*, B*, void*, int, int, cudaStream_t, bool);                        \
     template void expert_products<G>(const Layer&, const void* const*, int, const int*,           \
