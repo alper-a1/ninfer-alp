@@ -83,10 +83,13 @@ or `max`. The model can emit a reasoning block even at low effort. `--no-thinkin
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
 limit. Video is unavailable.
 
-By default, the next user message removes earlier assistant reasoning from the prompt.
-The model still sees its reasoning while it waits for tool results in the current turn.
-Use `--preserve-thinking` or set `preserve_thinking` to true on a request to keep earlier
-reasoning. The engine also applies this rule to files with older embedded templates.
+By default, the prompt keeps the reasoning of earlier assistant messages that the client sends
+back, as Mistral's [reasoning guide](https://docs.mistral.ai/capabilities/reasoning) asks, and the
+next turn reuses the cached prefix. Use `--no-preserve-thinking` or set `preserve_thinking` to
+false on a request to remove it at the next user message: prompts get shorter, and each new user
+message reads the conversation again from the first removed block. The model still sees its
+reasoning while it waits for tool results in the current turn. The engine applies this rule to
+every Mistral 5 file, whatever its embedded template does.
 
 Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
 Ordinary chat at low effort still lets the model open a thought.
