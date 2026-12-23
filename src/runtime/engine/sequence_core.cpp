@@ -360,6 +360,8 @@ struct SequenceCore<Instance>::Impl {
     // Wall-clock decode-vs-prefill duty-cycle tracker (Stage B3): active when
     // prefill_stall_budget_ms > 0 and both decode & prefill are running.
     double decode_duty_share              = 0.35;
+    double prefill_escalate_s             = 60.0;
+    double prefill_duty_floor             = 0.12;
     double idle_spill_seconds             = 5.0;
     double decode_round_ns                = 20000000.0;
     double decode_burst_ns                = 0.0;
@@ -536,6 +538,16 @@ struct SequenceCore<Instance>::Impl {
             if (end != env_share && parsed >= 0.20 && parsed <= 0.85) {
                 decode_duty_share = parsed;
             }
+        }
+        if (const char* env_esc = std::getenv("NINFER_PREFILL_ESCALATE_S")) {
+            char* end = nullptr;
+            const double v = std::strtod(env_esc, &end);
+            if (end != env_esc && v >= 0.0 && v <= 600.0) { prefill_escalate_s = v; }
+        }
+        if (const char* env_floor = std::getenv("NINFER_DECODE_DUTY_FLOOR")) {
+            char* end = nullptr;
+            const double v = std::strtod(env_floor, &end);
+            if (end != env_floor && v >= 0.05 && v <= 0.50) { prefill_duty_floor = v; }
         }
         CUDA_CHECK(cudaEventCreate(&prefill_ev_start));
         CUDA_CHECK(cudaEventCreate(&prefill_ev_end));
@@ -1572,7 +1584,16 @@ struct SequenceCore<Instance>::Impl {
             if (decode_run == 0) { return false; }
             const std::uint32_t next_toks = planned_prefill_tokens(*prefilling, decoding);
             const double pred_prefill_ns  = static_cast<double>(next_toks) * prefill_ns_per_tok;
-            const double ratio            = decode_duty_share / (1.0 - decode_duty_share);
+            double eff_share              = decode_duty_share;
+            if (prefill_escalate_s > 0.0) {
+                const double age_s = seconds(prefilling->admitted, Clock::now());
+                if (age_s > prefill_escalate_s) {
+                    const double floor_share = std::min(decode_duty_share, prefill_duty_floor);
+                    const double t           = std::min(1.0, (age_s - prefill_escalate_s) / 90.0);
+                    eff_share                = decode_duty_share + t * (floor_share - decode_duty_share);
+                }
+            }
+            const double ratio            = eff_share / (1.0 - eff_share);
             const double target_decode_ns = std::min(pred_prefill_ns * ratio, 1500000000.0);
             return decode_burst_ns >= target_decode_ns;
         };
