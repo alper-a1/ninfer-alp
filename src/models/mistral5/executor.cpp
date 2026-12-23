@@ -950,9 +950,9 @@ struct Core {
                 throw std::invalid_argument(
                     "Mistral 5: the DMA share must be 0..1 and CPU threads 0..256");
             }
-            // Under expert parallelism every device copies its misses.
-            if (dma_share < 1 && ranges.empty()) {
-                const int most              = (kernels::grouped_pairs - 1) / routes;
+            // Under expert parallelism Rank 0 still uses CPU experts for its misses (peer.cpu = {}).
+            if (dma_share < 1) {
+                const int most              = kernels::grouped_pairs / routes;
                 cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes);
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
@@ -2700,6 +2700,10 @@ struct Core {
                           static_cast<const int*>(local.p), down, tmp, products0, routing.p, n,
                           stream);
         }
+        if (call.cpu && delivery) {
+            kernels::take_rows<G>(call.products, products0, call.cached_ids, call.missing_ids,
+                                  call.cpu, n, routes, stream);
+        }
         p2p_wait_up(false);
         // Safe to write normalized latent sum into tmp (disjoint from products0) so x stays intact
         kernels::combine_add_norm<G>(l, products0, share, static_cast<const int*>(local.p),
@@ -2962,7 +2966,7 @@ struct Core {
         feed_forward(l, x, y, tmp, 1);
         if (forked) {
             join_experts();
-        } else if (dense_p2p && !ranges.empty() && peers.size() == 2 && !call.cpu) {
+        } else if (dense_p2p && !ranges.empty() && peers.size() == 2) {
             routed_experts_sym_p2p(l, down, routed, tmp, 1);
         } else {
             routed_experts(l, down, x, routed, tmp, 1);
@@ -3064,7 +3068,7 @@ struct Core {
         feed_forward(l, x, y, tmp, n);
         if (forked) {
             join_experts();
-        } else if (dense_p2p && !ranges.empty() && peers.size() == 2 && !call.cpu) {
+        } else if (dense_p2p && !ranges.empty() && peers.size() == 2) {
             routed_experts_sym_p2p(l, down, routed, tmp, n);
         } else {
             routed_experts(l, down, x, routed, tmp, n);
@@ -3308,7 +3312,7 @@ struct Core {
                     if (async_moe_launched) {
                         extra_r0      = routed;
                         extra_wait_ev = sym_moe_join_ev;
-                    } else if (l.bank >= 0 && !forked && !ranges.empty() && !call.cpu) {
+                    } else if (l.bank >= 0 && !forked && !ranges.empty()) {
                         routed_experts_sym_p2p(l, down, routed, tmp, n);
                         extra_r0 = routed;
                     }
