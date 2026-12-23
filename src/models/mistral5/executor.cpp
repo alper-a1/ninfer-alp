@@ -2419,8 +2419,8 @@ struct Core {
         const auto table = from.tables(l.bank);
         if (from.fully_resident()) {
             if (narrow(n)) {
-                kernels::narrow_experts<G>(l, table, count, ids, x, intermediate, products, n,
-                                           routes, on);
+                kernels::narrow_experts<G>(l, table, count, ids, x, intermediate, products,
+                                           workspace, n, routes, on);
             } else {
                 kernels::expert_products<G>(l, table, count, ids, x, intermediate, products,
                                             workspace, n, routes, on, fast_experts);
@@ -2428,11 +2428,11 @@ struct Core {
             return;
         }
         if (narrow(n)) {
-            kernels::narrow_experts<G>(l, table, count, c.cached_ids, x, intermediate, products, n,
-                                       routes, on);
+            kernels::narrow_experts<G>(l, table, count, c.cached_ids, x, intermediate, products,
+                                       workspace, n, routes, on);
             from.await(on);
-            kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                       routes, on);
+            kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products,
+                                       workspace, n, routes, on);
         } else {
             from.await(on);
             kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,

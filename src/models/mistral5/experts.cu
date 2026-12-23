@@ -741,6 +741,338 @@ __global__ void __launch_bounds__(128, 4)
     }
 }
 
+__device__ __forceinline__ void mma884(float (&c)[8], unsigned a0, unsigned a1, unsigned b0,
+                                       unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
+                   "+f"(c[6]), "+f"(c[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#else
+    (void)c;
+    (void)a0;
+    (void)a1;
+    (void)b0;
+    (void)b1;
+#endif
+}
+
+constexpr int kMaxNarrowPairs = 320;
+
+struct NarrowPlan {
+    int active_count;
+    int expert_id[kMaxNarrowPairs];
+    int pair_offset[kMaxNarrowPairs + 1];
+    int sorted_pairs[kMaxNarrowPairs];
+};
+
+__global__ void __launch_bounds__(256)
+    compact_narrow_kernel(const int* __restrict__ ids, int pairs, int count,
+                          NarrowPlan* __restrict__ plan) {
+    static_assert(experts <= 512);
+    __shared__ int s_count[512];
+    __shared__ int s_start[512];
+    __shared__ int s_pos[kMaxNarrowPairs];
+    const int tid      = int(threadIdx.x);
+    s_count[tid]       = 0;
+    s_count[tid + 256] = 0;
+    __syncthreads();
+    int e = -1;
+    if (tid < pairs) {
+        e = ids[tid];
+        if (e >= 0 && e < count) {
+            s_pos[tid] = atomicAdd(&s_count[e], 1);
+        } else {
+            e = -1;
+        }
+    }
+    int e2 = -1;
+    if (tid + 256 < pairs) {
+        e2 = ids[tid + 256];
+        if (e2 >= 0 && e2 < count) {
+            s_pos[tid + 256] = atomicAdd(&s_count[e2], 1);
+        } else {
+            e2 = -1;
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        int num_active  = 0;
+        int total_pairs = 0;
+        for (int base = 0; base < count; base += 32) {
+            const int idx       = base + tid;
+            const int c         = (idx < count) ? s_count[idx] : 0;
+            const unsigned mask = __ballot_sync(0xffffffffU, c > 0);
+            if (mask) {
+                const int active_rank = num_active + __popc(mask & ((1U << tid) - 1));
+                int off               = c;
+#pragma unroll
+                for (int d = 1; d < 32; d <<= 1) {
+                    const int prev = __shfl_up_sync(0xffffffffU, off, d);
+                    if (tid >= d) { off += prev; }
+                }
+                const int start = total_pairs + off - c;
+                if (c > 0) {
+                    plan->expert_id[active_rank]   = idx;
+                    plan->pair_offset[active_rank] = start;
+                    s_start[idx]                   = start;
+                }
+                num_active += __popc(mask);
+                total_pairs += __shfl_sync(0xffffffffU, off, 31);
+            }
+        }
+        if (tid == 0) {
+            plan->active_count            = num_active;
+            plan->pair_offset[num_active] = total_pairs;
+        }
+    }
+    __syncthreads();
+    if (e >= 0) { plan->sorted_pairs[s_start[e] + s_pos[tid]] = tid; }
+    if (e2 >= 0) { plan->sorted_pairs[s_start[e2] + s_pos[tid + 256]] = tid + 256; }
+}
+
+// Compacted multi-token Volta sm_70 HMMA.884 MoE decode kernel:
+// - Reads unique local experts from NarrowPlan (eliminating all -1 and duplicate CTAs).
+// - Keeps chunked-K (256 cols) 8.9 KiB SMEM footprint for both w1 and w2 (high occupancy).
+// - now == 1: coalesced streaming scalar FP32 dot product.
+// - now >= 2 (up to 8 tokens/pass): coalesced HBM2 weight staging + direct E2M1->FP16 decode +
+//   per-chunk power-of-two scaled BF16->FP16 activations + Volta mma.m8n8k4 FP32 accumulation
+//   (4 quad-pairs split the 8 staged MXFP4 blocks, then reduce via 2 warp shuffles).
+template <int K, int N, bool Up>
+__global__ void __launch_bounds__(128, 6)
+    narrow_sm70_kernel(Weight base, const void* const* table, int count,
+                       const NarrowPlan* __restrict__ plan, const B* __restrict__ x,
+                       B* __restrict__ y, int routes) {
+    const int u = int(blockIdx.y);
+    if (u >= plan->active_count) { return; }
+    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = 32;
+    constexpr int kChunkCols = kAhead * kCols; // 256
+    constexpr int kWords = kAhead * kBlock / 8, kRowPitch = 144, kLoads = (8 * kWords + 31) / 32;
+    static_assert(kSteps % kAhead == 0 && N % kTile == 0 && kAhead * kBlock % 8 == 0 &&
+                  kStride % 8 == 0 && kWords * 8 <= kRowPitch);
+    union XsBuf {
+        float f1[kChunkCols];
+        struct {
+            __half h[8][kChunkCols + 8];
+            float sc[8];
+        } hm;
+    };
+    __shared__ __align__(16) XsBuf xs;
+    __shared__ __align__(16) unsigned char staged[4][8 * kRowPitch];
+    const int tid        = int(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int e          = plan->expert_id[u];
+    const int first_pair = plan->pair_offset[u];
+    const int members    = plan->pair_offset[u + 1] - first_pair;
+    const int own        = (tid >> 2) & 7;
+    const int row        = int(blockIdx.x) * kTile + (tid >> 2);
+    const int quarter    = tid & 3;
+    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
+                          : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
+    w += std::int64_t(int(blockIdx.x) * kTile + warp * 8) * kStride;
+    int source[kLoads], target[kLoads];
+#pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+        const int t = 32 * j + lane, r = t / kWords, word = t % kWords;
+        source[j]   = t < 8 * kWords ? r * kStride + 8 * word : -1;
+        target[j]   = r * kRowPitch + 8 * word;
+    }
+    unsigned char* tile = staged[warp];
+    uint2 next[kLoads];
+    const auto fetch = [&](int first) {
+#pragma unroll
+        for (int j = 0; j < kLoads; ++j) {
+            if (source[j] >= 0) {
+                next[j] = __ldcs(reinterpret_cast<const uint2*>(w + source[j] + first * kBlock));
+            }
+        }
+    };
+    const auto stash = [&] {
+#pragma unroll
+        for (int j = 0; j < kLoads; ++j) {
+            if (source[j] >= 0) { *reinterpret_cast<uint2*>(tile + target[j]) = next[j]; }
+        }
+    };
+    fetch(0);
+    for (int done = 0; done < members; done += 8) {
+        const int now = min(8, members - done);
+        if (now == 1) {
+            const int p         = plan->sorted_pairs[first_pair + done];
+            const auto* from32  = reinterpret_cast<const unsigned*>(
+                x + std::int64_t(Up ? p / routes : p) * K);
+            float acc = 0.0f;
+            for (int first = 0; first < kSteps; first += kAhead) {
+                const float2 a      = pair_of(from32[first * (kCols / 2) + tid]);
+                xs.f1[2 * tid]      = a.x;
+                xs.f1[2 * tid + 1]  = a.y;
+                stash();
+                __syncthreads();
+                if (first + kAhead < kSteps) {
+                    fetch(first + kAhead);
+                } else if (done + 8 < members) {
+                    fetch(0);
+                }
+                const unsigned char* mine = tile + own * kRowPitch;
+#pragma unroll
+                for (int i = 0; i < kAhead; ++i) {
+                    const int at         = i * kBlock + 1 + 4 * quarter;
+                    const unsigned low   = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
+                    const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
+                    const unsigned codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
+                    const float s        = block_scale(mine[i * kBlock]);
+                    float blk_sum        = 0.0f;
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        unsigned a0, b0;
+                        codes_bf16(codes, 4 * half, a0, b0);
+                        const float2 pv = pair_of(a0), qv = pair_of(b0);
+                        const float4 cv = *reinterpret_cast<const float4*>(
+                            &xs.f1[i * kCols + 16 * half + 4 * quarter]);
+                        float t = __fmaf_rn(pv.x, cv.x, blk_sum);
+                        t       = __fmaf_rn(pv.y, cv.y, t);
+                        t       = __fmaf_rn(qv.x, cv.z, t);
+                        blk_sum = __fmaf_rn(qv.y, cv.w, t);
+                    }
+                    acc = __fmaf_rn(s, blk_sum, acc);
+                }
+                __syncthreads();
+            }
+            float sum = acc;
+            sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+            sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+            if (!quarter) {
+                y[std::int64_t(p) * N + row] = __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+            }
+        } else {
+            const int h       = lane >> 4;
+            const int q       = (lane >> 2) & 3;
+            const int l4      = lane & 3;
+            const int own_row = l4 + 4 * h;
+            const int r_lo    = (lane & 1) + 4 * h;
+            const int r_hi    = r_lo + 2;
+            const int c_lo    = lane & 2;
+            float acc[8]      = {};
+            for (int first = 0; first < kSteps; first += kAhead) {
+#pragma unroll
+                for (int g = warp; g < 8; g += 4) {
+                    if (g < now) {
+                        const int p      = plan->sorted_pairs[first_pair + done + g];
+                        const auto* from = reinterpret_cast<const uint4*>(
+                            x + std::int64_t(Up ? p / routes : p) * K + first * kCols);
+                        const uint4 v   = from[lane];
+                        const float2 a0 = pair_of(v.x), a1 = pair_of(v.y);
+                        const float2 a2 = pair_of(v.z), a3 = pair_of(v.w);
+                        float m         = fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)),
+                                                fmaxf(fabsf(a1.x), fabsf(a1.y)));
+                        m               = fmaxf(m, fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)),
+                                                         fmaxf(fabsf(a3.x), fabsf(a3.y))));
+                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 16));
+                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 8));
+                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 4));
+                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 2));
+                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 1));
+                        float sc = 0.0f, inv_sc = 0.0f;
+                        if (m > 0.0f) {
+                            const int exp_biased = int((__float_as_uint(m) >> 23) & 0xffu);
+                            const int sc_biased  = max(1, min(253, exp_biased - 6));
+                            sc                   = __uint_as_float(unsigned(sc_biased) << 23);
+                            inv_sc               = __uint_as_float(unsigned(254 - sc_biased) << 23);
+                        }
+                        const __half2 h0 = __floats2half2_rn(a0.x * inv_sc, a0.y * inv_sc);
+                        const __half2 h1 = __floats2half2_rn(a1.x * inv_sc, a1.y * inv_sc);
+                        const __half2 h2 = __floats2half2_rn(a2.x * inv_sc, a2.y * inv_sc);
+                        const __half2 h3 = __floats2half2_rn(a3.x * inv_sc, a3.y * inv_sc);
+                        *reinterpret_cast<uint4*>(&xs.hm.h[g][8 * lane]) = make_uint4(
+                            *reinterpret_cast<const unsigned*>(&h0),
+                            *reinterpret_cast<const unsigned*>(&h1),
+                            *reinterpret_cast<const unsigned*>(&h2),
+                            *reinterpret_cast<const unsigned*>(&h3));
+                        if (!lane) { xs.hm.sc[g] = sc; }
+                    } else {
+                        *reinterpret_cast<uint4*>(&xs.hm.h[g][8 * lane]) = make_uint4(0u, 0u, 0u, 0u);
+                        if (!lane) { xs.hm.sc[g] = 0.0f; }
+                    }
+                }
+                stash();
+                __syncthreads();
+                if (first + kAhead < kSteps) {
+                    fetch(first + kAhead);
+                } else if (done + 8 < members) {
+                    fetch(0);
+                }
+                float chunk_acc[8] = {};
+#pragma unroll
+                for (int b_iter = 0; b_iter < 2; ++b_iter) {
+                    const int bi        = q + 4 * b_iter;
+                    const int off       = own_row * kRowPitch + bi * kBlock + 1;
+                    const auto* w32     = reinterpret_cast<const unsigned*>(tile + (off & ~3));
+                    const unsigned skew = unsigned(off & 3) * 8;
+                    unsigned word[5];
+#pragma unroll
+                    for (int i = 0; i < 5; ++i) { word[i] = w32[i]; }
+                    unsigned a[8][2];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const unsigned cw = __funnelshift_r(word[j], word[j + 1], skew);
+                        codes_f16(cw, 0, a[j][0], a[j][1]);
+                        codes_f16(cw, 4, a[j + 4][0], a[j + 4][1]);
+                    }
+                    float blk_acc[8]    = {};
+                    const __half* b_ptr = &xs.hm.h[own_row][bi * 32];
+#pragma unroll
+                    for (int ke = 0; ke < 8; ++ke) {
+                        const uint2 bv = *reinterpret_cast<const uint2*>(b_ptr + 4 * ke);
+                        mma884(blk_acc, a[ke][0], a[ke][1], bv.x, bv.y);
+                    }
+                    const float s_lo = block_scale(tile[r_lo * kRowPitch + bi * kBlock]);
+                    const float s_hi = block_scale(tile[r_hi * kRowPitch + bi * kBlock]);
+                    chunk_acc[0]     = __fmaf_rn(s_lo, blk_acc[0], chunk_acc[0]);
+                    chunk_acc[1]     = __fmaf_rn(s_lo, blk_acc[1], chunk_acc[1]);
+                    chunk_acc[2]     = __fmaf_rn(s_hi, blk_acc[2], chunk_acc[2]);
+                    chunk_acc[3]     = __fmaf_rn(s_hi, blk_acc[3], chunk_acc[3]);
+                    chunk_acc[4]     = __fmaf_rn(s_lo, blk_acc[4], chunk_acc[4]);
+                    chunk_acc[5]     = __fmaf_rn(s_lo, blk_acc[5], chunk_acc[5]);
+                    chunk_acc[6]     = __fmaf_rn(s_hi, blk_acc[6], chunk_acc[6]);
+                    chunk_acc[7]     = __fmaf_rn(s_hi, blk_acc[7], chunk_acc[7]);
+                }
+                const float sc0 = xs.hm.sc[c_lo];
+                const float sc1 = xs.hm.sc[c_lo + 1];
+                const float sc4 = xs.hm.sc[c_lo + 4];
+                const float sc5 = xs.hm.sc[c_lo + 5];
+                acc[0]          = __fmaf_rn(sc0, chunk_acc[0], acc[0]);
+                acc[1]          = __fmaf_rn(sc1, chunk_acc[1], acc[1]);
+                acc[2]          = __fmaf_rn(sc0, chunk_acc[2], acc[2]);
+                acc[3]          = __fmaf_rn(sc1, chunk_acc[3], acc[3]);
+                acc[4]          = __fmaf_rn(sc4, chunk_acc[4], acc[4]);
+                acc[5]          = __fmaf_rn(sc5, chunk_acc[5], acc[5]);
+                acc[6]          = __fmaf_rn(sc4, chunk_acc[6], acc[6]);
+                acc[7]          = __fmaf_rn(sc5, chunk_acc[7], acc[7]);
+                __syncthreads();
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[i] += __shfl_xor_sync(0xffffffffU, acc[i], 4);
+                acc[i] += __shfl_xor_sync(0xffffffffU, acc[i], 8);
+            }
+            if (q == 0) {
+                const int r_base = int(blockIdx.x) * kTile + warp * 8;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int c = (i & 4) + c_lo + (i & 1);
+                    if (c < now) {
+                        const int r = r_base + (lane & 1) + (i & 2) + 4 * h;
+                        const int p = plan->sorted_pairs[first_pair + done + c];
+                        y[std::int64_t(p) * N + r] =
+                            __float2bfloat16_rn(Up ? expert_relu2(acc[i]) : acc[i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Block p: the CPU's row of pair p, which neither stage of the call computed.
 template <class G>
 __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, const int* missing,
@@ -849,9 +1181,21 @@ void map_ids(int* ids, const int* map, int count, cudaStream_t stream) {
 
 template <class G>
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
-                    const B* input, B* intermediate, B* products, int n, int routes,
-                    cudaStream_t stream) {
+                    const B* input, B* intermediate, B* products, void* workspace, int n,
+                    int routes, cudaStream_t stream) {
     constexpr int latent = G::latent, width = G::width;
+    const int pairs = n * routes;
+    if (workspace && pairs <= kMaxNarrowPairs && ops::current_device_volta()) {
+        auto* plan = static_cast<NarrowPlan*>(workspace);
+        compact_narrow_kernel<<<1, 256, 0, stream>>>(ids, pairs, count, plan);
+        const int max_active = std::min(pairs, count);
+        narrow_sm70_kernel<latent, width, true><<<dim3(width / 32, max_active), 128, 0, stream>>>(
+            l.w1, table, count, plan, input, intermediate, routes);
+        narrow_sm70_kernel<width, latent, false><<<dim3(latent / 32, max_active), 128, 0, stream>>>(
+            l.w2, table, count, plan, intermediate, products, routes);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     static const bool carved = [] {
         cudaFuncSetAttribute(reinterpret_cast<const void*>(narrow_kernel<latent, width, true>),
                              cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -862,9 +1206,9 @@ void narrow_experts(const Layer& l, const void* const* table, int count, const i
         return true;
     }();
     (void)carved;
-    narrow_kernel<latent, width, true><<<dim3(width / 32, n * routes), 128, 0, stream>>>(
+    narrow_kernel<latent, width, true><<<dim3(width / 32, pairs), 128, 0, stream>>>(
         l.w1, table, count, ids, input, intermediate, routes);
-    narrow_kernel<width, latent, false><<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
+    narrow_kernel<width, latent, false><<<dim3(latent / 32, pairs), 128, 0, stream>>>(
         l.w2, table, count, ids, intermediate, products, routes);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -889,9 +1233,10 @@ template <class G>
 std::size_t expert_workspace_bytes(int n, int routes) {
     const int pairs = n * routes;
     const std::size_t simt = simt_tier() ? std::size_t(simt_groups(pairs)) * sizeof(int2) + sizeof(int) : 0;
-    return round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
-           std::max({ops::current_device_volta() ? volta_bytes<G>(pairs) : 0,
-                     turing_tier() ? turing_bytes(n, pairs) : 0, round256(simt)});
+    return std::max(round256(sizeof(NarrowPlan)),
+                    round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
+                        std::max({ops::current_device_volta() ? volta_bytes<G>(pairs) : 0,
+                                  turing_tier() ? turing_bytes(n, pairs) : 0, round256(simt)}));
 }
 
 template <class G>
@@ -977,7 +1322,7 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
                                cudaStream_t);                                                     \
     template void gather_rows<G>(const B*, B*, const int*, int, int, int, int, cudaStream_t);     \
     template void narrow_experts<G>(const Layer&, const void* const*, int, const int*, const B*,  \
-                                    B*, B*, int, int, cudaStream_t);                              \
+                                    B*, B*, void*, int, int, cudaStream_t);                       \
     template std::size_t expert_workspace_bytes<G>(int, int);                                     \
     template void grouped_experts<G>(const Layer&, const void* const*, int, const int*,           \
                                      const B*, B*, B*, void*, int, int, cudaStream_t, bool);

@@ -104,8 +104,8 @@ std::size_t expert_workspace_bytes(int n, int routes);
 // The products of a call of fewer than grouped_pairs pairs.
 template <class G>
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
-                    const B* input, B* intermediate, B* products, int n, int routes,
-                    cudaStream_t stream);
+                    const B* input, B* intermediate, B* products, void* workspace, int n,
+                    int routes, cudaStream_t stream);
 // The products of a call, narrow or grouped by its pairs. `fast` (--fast-prefill's prompt calls):
 // on a card with E4M3 tensor cores, a grouped call's products in E4M3, lossy (experts_e4m3.cu).
 template <class G>
