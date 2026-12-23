@@ -7,8 +7,10 @@
 #include "ops/hyper_connection/coded_bf16.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
 #include <cuda_fp16.h>
+#include <math_constants.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <stdexcept>
 
@@ -1311,6 +1313,209 @@ void quantize_mxfp8(const B* x, unsigned char* codes, unsigned char* scales, std
     }
     quantize_mxfp8_kernel<<<unsigned((blocks + 7) / 8), 256, 0, stream>>>(
         x, codes, scales, blocks);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+__device__ __forceinline__ bool half_argmax_better(float v, std::int32_t r, float best_v,
+                                                   std::int32_t best_r) {
+    return (v > best_v) || (v == best_v && r < best_r);
+}
+
+__device__ __forceinline__ void half_argmax_join(float& m, float& s, std::int32_t& r,
+                                                 float om, float os, std::int32_t orow) {
+    const float top = fmaxf(m, om);
+    if (top > -3.402823466e+38F) {
+        s = (m <= -3.402823466e+38F ? s : s * expf(m - top)) +
+            (om <= -3.402823466e+38F ? os : os * expf(om - top));
+    } else {
+        s += os;
+    }
+    if (half_argmax_better(om, orow, m, r)) { r = orow; }
+    m = top;
+}
+
+__global__ void __launch_bounds__(256)
+    half_argmax_tile_kernel(const B* __restrict__ logits, HalfArgmax* __restrict__ partials,
+                            int half_v) {
+    const int col = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    const B* row_base = logits + std::int64_t(col) * half_v;
+    const int stride  = int(gridDim.x) * 256 * 4;
+    float maximum     = -CUDART_INF_F;
+    std::int32_t best = INT_MAX;
+    for (int base = (int(blockIdx.x) * 256 + tid) * 4; base < half_v; base += stride) {
+        const uint2 bits = *reinterpret_cast<const uint2*>(row_base + base);
+        const float2 a   = pair_of(bits.x);
+        const float2 b   = pair_of(bits.y);
+        const float vals[4] = {a.x, a.y, b.x, b.y};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (half_argmax_better(vals[i], base + i, maximum, best)) {
+                maximum = vals[i];
+                best    = base + i;
+            }
+        }
+    }
+    __shared__ float sm_max[8], sm_sum[8];
+    __shared__ std::int32_t sm_row[8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om     = __shfl_down_sync(0xffffffffU, maximum, off);
+        const std::int32_t orow = __shfl_down_sync(0xffffffffU, best, off);
+        if (lane < off && half_argmax_better(om, orow, maximum, best)) {
+            maximum = om;
+            best    = orow;
+        }
+    }
+    if (lane == 0) {
+        sm_max[warp] = maximum;
+        sm_row[warp] = best;
+    }
+    __syncthreads();
+    maximum = sm_max[0];
+    best    = sm_row[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+        if (half_argmax_better(sm_max[w], sm_row[w], maximum, best)) {
+            maximum = sm_max[w];
+            best    = sm_row[w];
+        }
+    }
+    float sum = 0.0F;
+    for (int base = (int(blockIdx.x) * 256 + tid) * 4; base < half_v; base += stride) {
+        const uint2 bits = *reinterpret_cast<const uint2*>(row_base + base);
+        const float2 a   = pair_of(bits.x);
+        const float2 b   = pair_of(bits.y);
+        sum += expf(a.x - maximum) + expf(a.y - maximum) + expf(b.x - maximum) +
+               expf(b.y - maximum);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) { sum += __shfl_down_sync(0xffffffffU, sum, off); }
+    if (lane == 0) { sm_sum[warp] = sum; }
+    __syncthreads();
+    if (tid == 0) {
+        float tot = sm_sum[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) { tot += sm_sum[w]; }
+        partials[std::int64_t(col) * int(gridDim.x) + int(blockIdx.x)] = {maximum, tot, best, 0};
+    }
+}
+
+__global__ void __launch_bounds__(128)
+    half_argmax_join_p2p_push_kernel(const HalfArgmax* __restrict__ partials, int tiles,
+                                     int row_offset, HalfArgmax* __restrict__ peer_dst,
+                                     unsigned* local_done, unsigned* peer_flag) {
+    const int col  = int(blockIdx.x);
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    const HalfArgmax* p = partials + std::int64_t(col) * tiles;
+    float m = -CUDART_INF_F, s = 0.0F;
+    std::int32_t r = INT_MAX;
+    for (int i = tid; i < tiles; i += 128) {
+        const HalfArgmax h = p[i];
+        half_argmax_join(m, s, r, h.max_val, h.sum_exp, h.row);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om     = __shfl_down_sync(0xffffffffU, m, off);
+        const float os     = __shfl_down_sync(0xffffffffU, s, off);
+        const std::int32_t orow = __shfl_down_sync(0xffffffffU, r, off);
+        if (lane < off) { half_argmax_join(m, s, r, om, os, orow); }
+    }
+    __shared__ float sm_m[4], sm_s[4];
+    __shared__ std::int32_t sm_r[4];
+    if (lane == 0) {
+        sm_m[warp] = m;
+        sm_s[warp] = s;
+        sm_r[warp] = r;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int w = 1; w < 4; ++w) { half_argmax_join(m, s, r, sm_m[w], sm_s[w], sm_r[w]); }
+        const std::int32_t gr = (r == INT_MAX) ? INT_MAX : (r + row_offset);
+        peer_dst[col]         = {m, s, gr, 0};
+        __threadfence_system();
+        if (gridDim.x == 1U) {
+            *reinterpret_cast<volatile unsigned*>(peer_flag) = 1U;
+        } else {
+            const unsigned prev = atomicAdd(local_done, 1U);
+            if (prev + 1U == gridDim.x) {
+                *local_done                                      = 0U;
+                *reinterpret_cast<volatile unsigned*>(peer_flag) = 1U;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+    half_argmax_join_merge_kernel(const HalfArgmax* __restrict__ local_partials, int tiles,
+                                  const HalfArgmax* __restrict__ peer_partials,
+                                  std::int32_t* __restrict__ out_ids,
+                                  float* __restrict__ out_logprobs) {
+    const int col  = int(blockIdx.x);
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    const HalfArgmax* p = local_partials + std::int64_t(col) * tiles;
+    float m = -CUDART_INF_F, s = 0.0F;
+    std::int32_t r = INT_MAX;
+    for (int i = tid; i < tiles; i += 128) {
+        const HalfArgmax h = p[i];
+        half_argmax_join(m, s, r, h.max_val, h.sum_exp, h.row);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om     = __shfl_down_sync(0xffffffffU, m, off);
+        const float os     = __shfl_down_sync(0xffffffffU, s, off);
+        const std::int32_t orow = __shfl_down_sync(0xffffffffU, r, off);
+        if (lane < off) { half_argmax_join(m, s, r, om, os, orow); }
+    }
+    __shared__ float sm_m[4], sm_s[4];
+    __shared__ std::int32_t sm_r[4];
+    if (lane == 0) {
+        sm_m[warp] = m;
+        sm_s[warp] = s;
+        sm_r[warp] = r;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int w = 1; w < 4; ++w) { half_argmax_join(m, s, r, sm_m[w], sm_s[w], sm_r[w]); }
+        const HalfArgmax peer = peer_partials[col];
+        half_argmax_join(m, s, r, peer.max_val, peer.sum_exp, peer.row);
+        if (r == INT_MAX) {
+            r = 0;
+            s = CUDART_NAN_F;
+        }
+        out_ids[col]      = r;
+        out_logprobs[col] = -logf(s);
+    }
+}
+
+} // namespace
+
+void half_argmax_push_p2p(const B* logits, int half_v, int n, int row_offset, void* tile_scratch,
+                          void* peer_dst, unsigned* local_done, unsigned* peer_flag,
+                          cudaStream_t stream) {
+    auto* parts = static_cast<HalfArgmax*>(tile_scratch);
+    half_argmax_tile_kernel<<<dim3(kHalfArgmaxTiles, unsigned(n)), 256, 0, stream>>>(
+        logits, parts, half_v);
+    half_argmax_join_p2p_push_kernel<<<unsigned(n), 128, 0, stream>>>(
+        parts, kHalfArgmaxTiles, row_offset, static_cast<HalfArgmax*>(peer_dst), local_done,
+        peer_flag);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void half_argmax_wait_merge(const B* logits, int half_v, int n, void* tile_scratch,
+                            const void* peer_src, unsigned* local_flag, std::int32_t* out_ids,
+                            float* out_logprobs, cudaStream_t stream) {
+    auto* parts = static_cast<HalfArgmax*>(tile_scratch);
+    half_argmax_tile_kernel<<<dim3(kHalfArgmaxTiles, unsigned(n)), 256, 0, stream>>>(
+        logits, parts, half_v);
+    p2p_wait(local_flag, stream);
+    half_argmax_join_merge_kernel<<<unsigned(n), 128, 0, stream>>>(
+        parts, kHalfArgmaxTiles, static_cast<const HalfArgmax*>(peer_src), out_ids, out_logprobs);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -317,4 +317,20 @@ void p2p_ring2_bcast_recv_bf16(std::uint64_t* my_in, B* local_dst, int count,
 void quantize_mxfp8(const B* x, unsigned char* codes, unsigned char* scales, std::int64_t values,
                     cudaStream_t stream);
 
+// Distributed exact two-half argmax + logprob for TP=2 vocab heads (16 B/token over P2P instead
+// of 256 KiB/token of half-vocab BF16 logits).
+struct alignas(16) HalfArgmax {
+    float max_val;
+    float sum_exp;
+    std::int32_t row;
+    std::int32_t pad;
+};
+inline constexpr int kHalfArgmaxTiles = 128;
+void half_argmax_push_p2p(const B* logits, int half_v, int n, int row_offset, void* tile_scratch,
+                          void* peer_dst, unsigned* local_done, unsigned* peer_flag,
+                          cudaStream_t stream);
+void half_argmax_wait_merge(const B* logits, int half_v, int n, void* tile_scratch,
+                            const void* peer_src, unsigned* local_flag, std::int32_t* out_ids,
+                            float* out_logprobs, cudaStream_t stream);
+
 } // namespace ninfer::models::mistral5::kernels

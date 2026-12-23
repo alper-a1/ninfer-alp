@@ -872,9 +872,12 @@ struct Core {
                                                             cudaEventDisableTiming));
                     }
                     if (m.mtp && m.mtp->head_peer) {
-                        const auto pbytes = ops::linear_workspace_capacity_bytes(
-                            m.mtp->head_peer->qtype, vocab / 2, hidden, ops::LinearPolicy::AllowA8,
-                            1, kernels::projection_tokens);
+                        const auto pbytes = std::max(
+                            ops::linear_workspace_capacity_bytes(
+                                m.mtp->head_peer->qtype, vocab / 2, hidden,
+                                ops::LinearPolicy::AllowA8, 1, kernels::projection_tokens),
+                            std::size_t(kernels::kHalfArgmaxTiles) * kernels::projection_tokens *
+                                sizeof(kernels::HalfArgmax));
                         peer.head_space = std::make_unique<WorkspaceArena>(pbytes);
                     }
                     if (m.delta_tp) {
@@ -2802,7 +2805,6 @@ struct Core {
         const std::size_t down_b = std::size_t(n) * latent * sizeof(B);
         const std::size_t ids_b  = (pairs * sizeof(int) + 15) / 16 * 16;
         const std::size_t wt_b   = (pairs * sizeof(float) + 15) / 16 * 16;
-        const std::size_t z_b    = std::size_t(n) * latent * sizeof(float);
         B* end                   = static_cast<B*>(scratch.p) + scratch.bytes / sizeof(B) / 16 * 16;
         B* moe_tmp               = end - std::size_t(n) * routes * (width + latent);
         B* products0             = moe_tmp + std::size_t(n) * routes * width;
@@ -2819,13 +2821,13 @@ struct Core {
                 CUDA_CHECK(cudaEventRecord(peer.moe_start_ev, peer.dense_stream));
                 CUDA_CHECK(cudaStreamWaitEvent(peer.moe_stream, peer.moe_start_ev, 0));
             }
+            const auto [first, last] = ranges[1];
+            auto* mine               = static_cast<int*>(peer.local.p);
             kernels::p2p_wait(static_cast<unsigned*>(peer.p2p_flag.p), peer.moe_stream);
             auto* pin        = static_cast<std::byte*>(peer.p2p_in.p);
             const B* pd      = reinterpret_cast<const B*>(pin);
             const int* pids  = reinterpret_cast<const int*>(pin + down_b);
             const float* pwt = reinterpret_cast<const float*>(pin + down_b + ids_b);
-            auto* mine       = static_cast<int*>(peer.local.p);
-            const auto [first, last] = ranges[1];
             ops::gguf::moe_local_experts(pids, int(pairs), int(first), int(last), mine,
                                          peer.moe_stream);
             auto* raw_prod = static_cast<B*>(peer.moe_products.p);
@@ -3038,12 +3040,25 @@ struct Core {
             }
         };
         // Nano's routed experts take the block's normed input (its shortcut), Flash's the FFN's.
+        const bool draft_async_moe =
+            G::mtp_shortcut && !forked && dense_p2p && !ranges.empty() && peers.size() == 2 &&
+            sym_moe_stream && peers[1].moe_stream &&
+            (!peers[1].delivery || peers[1].delivery->fully_resident());
         if constexpr (G::mtp_shortcut) {
             kernels::residual_norm<G>(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, 1, stream);
             routes();
+            if (draft_async_moe) { launch_routed_async(l, down, routed, 1); }
         }
         kernels::residual_norm<G>(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, 1, stream);
         mixer(l, Parts(&part, 1), x, y, tmp, 1, at, limit);
+        if (draft_async_moe) {
+            {
+                RankBinding bind(device, 1);
+                CUDA_CHECK(cudaEventRecord(peers[1].moe_sync_ev, peers[1].moe_stream));
+                CUDA_CHECK(cudaStreamWaitEvent(peers[1].dense_stream, peers[1].moe_sync_ev, 0));
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, sym_moe_join_ev, 0));
+        }
         kernels::residual_norm<G>(sum, y, nullptr, l.ffn.norm, sum, x, 1, stream);
         if constexpr (!G::mtp_shortcut) {
             CUDA_CHECK(cudaMemcpyAsync(routed, x, hidden * sizeof(B), cudaMemcpyDeviceToDevice,
@@ -3051,7 +3066,9 @@ struct Core {
             routes();
         }
         feed_forward(l, x, y, tmp, 1);
-        if (forked) {
+        if (draft_async_moe) {
+            // already completed in parallel with mixer()
+        } else if (forked) {
             join_experts();
         } else if (dense_p2p && !ranges.empty() && peers.size() == 2) {
             routed_experts_sym_p2p(l, down, routed, tmp, 1);
@@ -3059,13 +3076,59 @@ struct Core {
             routed_experts(l, down, x, routed, tmp, 1);
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, 1, stream);
-        draft_head_linear(state, static_cast<B*>(logits.p), 1);
-        Tensor head(logits.p, DType::BF16, {vocab, 1});
-        Tensor token(ids + j + 1, DType::I32, {1}),
-            logprob(static_cast<float*>(draft_probs.p) + j, DType::FP32, {1});
-        auto scope = head_space->scope();
-        ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
+        draft_head_argmax(state, ids + j + 1, static_cast<float*>(draft_probs.p) + j, 1);
         join_dense_p2p();
+    }
+
+    // Distributed exact two-half argmax + logprob for TP=2 proposal/head (16 B/token over P2P).
+    void draft_head_argmax(const B* state, std::int32_t* out_ids, float* out_logprobs, int n) {
+        const auto& d = *model.mtp;
+        if (!d.head || !d.head_peer || !dense_p2p) {
+            draft_head_linear(state, static_cast<B*>(logits.p), n);
+            Tensor head(logits.p, DType::BF16, {vocab, n});
+            Tensor token(out_ids, DType::I32, {n}), logprob(out_logprobs, DType::FP32, {n});
+            auto scope = head_space->scope();
+            ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
+            return;
+        }
+        constexpr int half_v    = vocab / 2;
+        const std::size_t in_b  = std::size_t(n) * hidden * sizeof(B);
+        const std::size_t tile_b =
+            std::size_t(kernels::kHalfArgmaxTiles) * std::size_t(n) * sizeof(kernels::HalfArgmax);
+        Peer& peer = peers[1];
+        kernels::p2p_push(peer.p2p_in.p, state, in_b, static_cast<unsigned*>(p2p_r0_done.p),
+                          static_cast<unsigned*>(peer.p2p_flag.p), stream);
+        {
+            RankBinding bind(device, 1);
+            kernels::p2p_wait(static_cast<unsigned*>(peer.p2p_flag.p), peer.dense_stream);
+            {
+                auto pscope = peer.head_space->scope();
+                Tensor pdst(peer.p2p_out.p, DType::BF16, {half_v, n});
+                ops::linear(Tensor(peer.p2p_in.p, DType::BF16, {hidden, n}), *d.head_peer, pdst,
+                            ops::LinearPolicy::AllowA8, *peer.head_space, peer.dense_stream);
+            }
+            {
+                auto pscope = peer.head_space->scope();
+                void* ptiles = peer.head_space->alloc_bytes(tile_b, 256).data;
+                kernels::half_argmax_push_p2p(
+                    static_cast<const B*>(peer.p2p_out.p), half_v, n, half_v, ptiles,
+                    p2p_r0_recv.p, static_cast<unsigned*>(peer.p2p_done.p),
+                    static_cast<unsigned*>(p2p_r0_flag.p), peer.dense_stream);
+            }
+        }
+        {
+            auto scope = head_space->scope();
+            Tensor ldst(logits.p, DType::BF16, {half_v, n});
+            ops::linear(Tensor(const_cast<B*>(state), DType::BF16, {hidden, n}), *d.head, ldst,
+                        ops::LinearPolicy::AllowA8, *head_space, stream);
+        }
+        {
+            auto scope = head_space->scope();
+            void* ltiles = head_space->alloc_bytes(tile_b, 256).data;
+            kernels::half_argmax_wait_merge(
+                static_cast<const B*>(logits.p), half_v, n, ltiles, p2p_r0_recv.p,
+                static_cast<unsigned*>(p2p_r0_flag.p), out_ids, out_logprobs, stream);
+        }
     }
 
     void draft_head_linear(const B* state, B* out, int n) {
@@ -3140,12 +3203,25 @@ struct Core {
                 route(l, routed, down, n);
             }
         };
+        const bool draft_async_moe =
+            G::mtp_shortcut && !forked && dense_p2p && !ranges.empty() && peers.size() == 2 &&
+            sym_moe_stream && peers[1].moe_stream &&
+            (!peers[1].delivery || peers[1].delivery->fully_resident());
         if constexpr (G::mtp_shortcut) {
             kernels::residual_norm<G>(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, n, stream);
             routes();
+            if (draft_async_moe) { launch_routed_async(l, down, routed, n); }
         }
         kernels::residual_norm<G>(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, n, stream);
         mixer(l, parts, x, y, tmp, n, at, limit);
+        if (draft_async_moe) {
+            {
+                RankBinding bind(device, 1);
+                CUDA_CHECK(cudaEventRecord(peers[1].moe_sync_ev, peers[1].moe_stream));
+                CUDA_CHECK(cudaStreamWaitEvent(peers[1].dense_stream, peers[1].moe_sync_ev, 0));
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, sym_moe_join_ev, 0));
+        }
         kernels::residual_norm<G>(sum, y, nullptr, l.ffn.norm, sum, x, n, stream);
         if constexpr (!G::mtp_shortcut) {
             CUDA_CHECK(cudaMemcpyAsync(routed, x, std::size_t(n) * hidden * sizeof(B),
@@ -3153,7 +3229,9 @@ struct Core {
             routes();
         }
         feed_forward(l, x, y, tmp, n);
-        if (forked) {
+        if (draft_async_moe) {
+            // already completed in parallel with mixer()
+        } else if (forked) {
             join_experts();
         } else if (dense_p2p && !ranges.empty() && peers.size() == 2) {
             routed_experts_sym_p2p(l, down, routed, tmp, n);
@@ -3161,12 +3239,7 @@ struct Core {
             routed_experts(l, down, x, routed, tmp, n);
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, n, stream);
-        draft_head_linear(state, static_cast<B*>(logits.p), n);
-        Tensor head(logits.p, DType::BF16, {vocab, n});
-        Tensor token(ids + (j + 1) * n, DType::I32, {n}),
-            logprob(static_cast<float*>(draft_probs.p) + j * n, DType::FP32, {n});
-        auto scope = head_space->scope();
-        ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
+        draft_head_argmax(state, ids + (j + 1) * n, static_cast<float*>(draft_probs.p) + j * n, n);
         join_dense_p2p();
     }
 
