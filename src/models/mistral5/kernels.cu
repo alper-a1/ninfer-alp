@@ -141,6 +141,107 @@ __global__ void __launch_bounds__(G::threads)
     if constexpr (Reads > 1) { take<G>(second, v, pos); }
 }
 
+// Fused P2P ring2 allreduce + residual stream write + 0/1/2 RMSNorm reads.
+// Overlaps loading the 3 FP32 residual streams from local HBM2 with PCIe P2P RTT and eliminates
+// the intermediate BF16 allreduce buffer write/read and separate connect_kernel launch.
+template <class G, int Reads>
+__global__ void __launch_bounds__(G::threads)
+    p2p_ring2_allreduce_connect_kernel(std::uint64_t* __restrict__ my_in,
+                                       std::uint64_t* __restrict__ peer_in,
+                                       const float* __restrict__ local_in,
+                                       const B* __restrict__ extra_bf16, float* __restrict__ r,
+                                       Weight write, Weight retain, Read first, Read second,
+                                       const unsigned* __restrict__ tag_ptr, unsigned call_id) {
+    if constexpr (G::hidden % 3 == 0 && (kTurns<G> * 4) % 3 == 0) {
+        constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
+        constexpr int kTriplesPerThread = (turns * 4) / 3;
+        constexpr int kTriplesPerTok    = hidden / 3;
+        const int t                     = int(blockIdx.x);
+        const int tid                   = int(threadIdx.x);
+        const std::int64_t pos          = std::int64_t(t) * hidden;
+        const unsigned tag15            = (((*tag_ptr) * 256u + call_id) & 0x7fffu) | 0x8000u;
+        const std::size_t off           = std::size_t(call_id & 3u) * kRingStride +
+                                std::size_t(t) * kTriplesPerTok;
+        std::uint64_t* my_buf           = my_in + off;
+        std::uint64_t* peer_buf         = peer_in + off;
+
+        unsigned short lb[turns * 4];
+        const auto* lin4 = reinterpret_cast<const float4*>(local_in + pos);
+#pragma unroll
+        for (int j = 0; j < turns; ++j) {
+            const int i = j * T + tid;
+            float4 lv   = lin4[i];
+            if (extra_bf16) {
+                const float4 ex = quad(extra_bf16 + pos, i);
+                lv.x += ex.x, lv.y += ex.y, lv.z += ex.z, lv.w += ex.w;
+            }
+            lb[4 * j + 0] = __bfloat16_as_ushort(__float2bfloat16_rn(lv.x));
+            lb[4 * j + 1] = __bfloat16_as_ushort(__float2bfloat16_rn(lv.y));
+            lb[4 * j + 2] = __bfloat16_as_ushort(__float2bfloat16_rn(lv.z));
+            lb[4 * j + 3] = __bfloat16_as_ushort(__float2bfloat16_rn(lv.w));
+        }
+
+#pragma unroll
+        for (int m = 0; m < kTriplesPerThread; ++m) {
+            const std::uint64_t w = std::uint64_t(lb[3 * m + 0]) |
+                                    (std::uint64_t(lb[3 * m + 1]) << 16) |
+                                    (std::uint64_t(lb[3 * m + 2]) << 32) |
+                                    (std::uint64_t(tag15) << 48);
+            *reinterpret_cast<volatile std::uint64_t*>(peer_buf + m * T + tid) = w;
+        }
+
+        auto* at = reinterpret_cast<float4*>(r + 3 * pos) + tid;
+        float4 v[3][turns];
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+#pragma unroll
+            for (int j = 0; j < turns; ++j) { v[s][j] = at[(s * turns + j) * T]; }
+        }
+
+        float xf[turns * 4];
+#pragma unroll
+        for (int m = 0; m < kTriplesPerThread; ++m) {
+            const long long t0 = clock64();
+            std::uint64_t rv;
+            for (;;) {
+                rv = *reinterpret_cast<const volatile std::uint64_t*>(my_buf + m * T + tid);
+                if (unsigned(rv >> 48) == tag15) { break; }
+                if (clock64() - t0 > 4000000000LL) { break; }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                __nanosleep(128u);
+#endif
+            }
+            *reinterpret_cast<volatile std::uint64_t*>(my_buf + m * T + tid) = 0ULL;
+            const float l0 = __bfloat162float(__ushort_as_bfloat16(lb[3 * m + 0]));
+            const float l1 = __bfloat162float(__ushort_as_bfloat16(lb[3 * m + 1]));
+            const float l2 = __bfloat162float(__ushort_as_bfloat16(lb[3 * m + 2]));
+            const float p0 = __bfloat162float(__ushort_as_bfloat16(std::uint16_t(rv)));
+            const float p1 = __bfloat162float(__ushort_as_bfloat16(std::uint16_t(rv >> 16)));
+            const float p2 = __bfloat162float(__ushort_as_bfloat16(std::uint16_t(rv >> 32)));
+            xf[3 * m + 0]  = bf16_value(l0 + p0);
+            xf[3 * m + 1]  = bf16_value(l1 + p1);
+            xf[3 * m + 2]  = bf16_value(l2 + p2);
+        }
+
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const float a = 1.f - 0.1f * sigmoid(-get(retain, s)), b = 2.f * sigmoid(get(write, s));
+#pragma unroll
+            for (int j = 0; j < turns; ++j) {
+                const float4 u = v[s][j];
+                v[s][j]        = {__fmaf_rn(b, xf[4 * j + 0], __fmul_rn(a, u.x)),
+                                  __fmaf_rn(b, xf[4 * j + 1], __fmul_rn(a, u.y)),
+                                  __fmaf_rn(b, xf[4 * j + 2], __fmul_rn(a, u.z)),
+                                  __fmaf_rn(b, xf[4 * j + 3], __fmul_rn(a, u.w))};
+                at[(s * turns + j) * T] = v[s][j];
+            }
+        }
+
+        if constexpr (Reads > 0) { take<G>(first, v, pos); }
+        if constexpr (Reads > 1) { take<G>(second, v, pos); }
+    }
+}
+
 constexpr int kWiden = 3; // turns of 256 values a block
 
 __global__ void widen_kernel(const B* from, float* to, int count) {
@@ -724,6 +825,32 @@ void connect(float* streams, const Write& write, std::initializer_list<Read> rea
     case 3: launch(connect_kernel<G, true, 0>); break;
     case 4: launch(connect_kernel<G, true, 1>); break;
     case 5: launch(connect_kernel<G, true, 2>); break;
+    default: return;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+void p2p_ring2_allreduce_connect(std::uint64_t* my_in, std::uint64_t* peer_in,
+                                 const float* local_in, const B* extra_bf16, float* streams,
+                                 const Connection& write_conn, const Read* reads, int read_count,
+                                 int n, const unsigned* tag_ptr, unsigned call_id,
+                                 cudaStream_t stream) {
+    if (n <= 0) { return; }
+    if (read_count < 0 || read_count > 2) {
+        throw std::invalid_argument("mistral5 p2p_ring2_allreduce_connect: at most two reads");
+    }
+    const Read first  = read_count > 0 ? reads[0] : Read{};
+    const Read second = read_count > 1 ? reads[1] : Read{};
+    const auto launch = [&](auto kernel) {
+        kernel<<<n, G::threads, 0, stream>>>(my_in, peer_in, local_in, extra_bf16, streams,
+                                             write_conn.write, write_conn.retention, first, second,
+                                             tag_ptr, call_id);
+    };
+    switch (read_count) {
+    case 0: launch(p2p_ring2_allreduce_connect_kernel<G, 0>); break;
+    case 1: launch(p2p_ring2_allreduce_connect_kernel<G, 1>); break;
+    case 2: launch(p2p_ring2_allreduce_connect_kernel<G, 2>); break;
     default: return;
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1430,6 +1557,10 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void embed<G>(const int*, Weight, float*, int, cudaStream_t);                        \
     template void connect<G>(float*, const Write&, std::initializer_list<Read>, int,               \
                              cudaStream_t);                                                       \
+    template void p2p_ring2_allreduce_connect<G>(std::uint64_t*, std::uint64_t*, const float*,    \
+                                                 const B*, float*, const Connection&,             \
+                                                 const Read*, int, int, const unsigned*,          \
+                                                 unsigned, cudaStream_t);                         \
     template void route<G>(const float*, Weight, int*, float*, int, int, cudaStream_t,            \
                            const ExpertRouteBias&, int*, int, int);                               \
     template void moe<G>(const Layer&, const void* const*, const int*, const float*, const B*,    \

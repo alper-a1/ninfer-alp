@@ -310,6 +310,12 @@ void p2p_ring2_allreduce_fp32_to_bf16(std::uint64_t* my_in, std::uint64_t* peer_
                                       const float* local_in, B* local_dst, int count,
                                       const unsigned* tag_ptr, unsigned call_id,
                                       cudaStream_t stream, const B* extra_bf16 = nullptr);
+template <class G>
+void p2p_ring2_allreduce_connect(std::uint64_t* my_in, std::uint64_t* peer_in,
+                                 const float* local_in, const B* extra_bf16, float* streams,
+                                 const Connection& write_conn, const Read* reads, int read_count,
+                                 int n, const unsigned* tag_ptr, unsigned call_id,
+                                 cudaStream_t stream);
 void p2p_ring2_bcast_send_bf16(std::uint64_t* peer_in, const B* local_src, int count,
                                const unsigned* tag_ptr, unsigned call_id, cudaStream_t stream);
 void p2p_ring2_bcast_recv_bf16(std::uint64_t* my_in, B* local_dst, int count,

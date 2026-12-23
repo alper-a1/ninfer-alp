@@ -2032,10 +2032,18 @@ struct Core {
         return injected;
     }
 
+    struct SymFuse {
+        float* streams = nullptr;
+        const Connection* conn = nullptr;
+        std::array<kernels::Read, 2> reads{};
+        int read_count = 0;
+    };
+
     // `at`: the device cell with the rows' first position, one a part; `limit`: the longest context
     // after them.
     void mixer(const Layer& l, Parts parts, const B* x, B* y, B* tmp, int n, const int* at,
-               int limit, unsigned* sym_call = nullptr) {
+               int limit, unsigned* sym_call = nullptr, const SymFuse* r0_fuse = nullptr,
+               const SymFuse* r1_fuse = nullptr) {
         // Each sequence's rows advance its own state. One sequence's are the call's n, which may be
         // a chunk of its part.
         const auto each = [&](auto&& advance) {
@@ -2154,13 +2162,23 @@ struct Core {
                     peer_linear(peer, l.out_peer, pd.out, pout, hidden, h_out, n, use_fp32);
                     if (dense_p2p) {
                         if (use_sym) {
-                            kernels::p2p_ring2_allreduce_fp32_to_bf16(
-                                static_cast<std::uint64_t*>(peer.ring_in.p),
-                                static_cast<std::uint64_t*>(r0_ring_in.p),
-                                static_cast<const float*>(pout),
-                                static_cast<B*>(peer.sym_y.p), n * hidden,
-                                static_cast<const unsigned*>(peer.ring_tag.p), *sym_call,
-                                peer.dense_stream);
+                            if (r1_fuse) {
+                                kernels::p2p_ring2_allreduce_connect<G>(
+                                    static_cast<std::uint64_t*>(peer.ring_in.p),
+                                    static_cast<std::uint64_t*>(r0_ring_in.p),
+                                    static_cast<const float*>(pout), nullptr, r1_fuse->streams,
+                                    *r1_fuse->conn, r1_fuse->reads.data(), r1_fuse->read_count, n,
+                                    static_cast<const unsigned*>(peer.ring_tag.p), *sym_call,
+                                    peer.dense_stream);
+                            } else {
+                                kernels::p2p_ring2_allreduce_fp32_to_bf16(
+                                    static_cast<std::uint64_t*>(peer.ring_in.p),
+                                    static_cast<std::uint64_t*>(r0_ring_in.p),
+                                    static_cast<const float*>(pout),
+                                    static_cast<B*>(peer.sym_y.p), n * hidden,
+                                    static_cast<const unsigned*>(peer.ring_tag.p), *sym_call,
+                                    peer.dense_stream);
+                            }
                         } else {
                             p2p_send_up(peer, out_b, eager_dma);
                         }
@@ -2216,10 +2234,21 @@ struct Core {
                     linear(l.out, d.out, y0, hidden, h_out, n, true);
                     if (dense_p2p) {
                         if (use_sym) {
-                            kernels::p2p_ring2_allreduce_fp32_to_bf16(
-                                static_cast<std::uint64_t*>(r0_ring_in.p),
-                                static_cast<std::uint64_t*>(peers[1].ring_in.p), y0, y, n * hidden,
-                                static_cast<const unsigned*>(r0_ring_tag.p), (*sym_call)++, stream);
+                            if (r0_fuse) {
+                                kernels::p2p_ring2_allreduce_connect<G>(
+                                    static_cast<std::uint64_t*>(r0_ring_in.p),
+                                    static_cast<std::uint64_t*>(peers[1].ring_in.p), y0, nullptr,
+                                    r0_fuse->streams, *r0_fuse->conn, r0_fuse->reads.data(),
+                                    r0_fuse->read_count, n,
+                                    static_cast<const unsigned*>(r0_ring_tag.p), (*sym_call)++,
+                                    stream);
+                            } else {
+                                kernels::p2p_ring2_allreduce_fp32_to_bf16(
+                                    static_cast<std::uint64_t*>(r0_ring_in.p),
+                                    static_cast<std::uint64_t*>(peers[1].ring_in.p), y0, y,
+                                    n * hidden, static_cast<const unsigned*>(r0_ring_tag.p),
+                                    (*sym_call)++, stream);
+                            }
                         } else if (eager_dma) {
                             p2p_wait_up(true);
                             kernels::add_fp32_to_bf16(y, y0,
@@ -2482,7 +2511,8 @@ struct Core {
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n,
                       unsigned* sym_call = nullptr, const B* extra_r0 = nullptr,
-                      cudaEvent_t extra_wait_ev = nullptr) {
+                      cudaEvent_t extra_wait_ev = nullptr, const SymFuse* r0_fuse = nullptr,
+                      const SymFuse* r1_fuse = nullptr) {
         const int dim = l.kind == '-' ? G::mlp : width;
         if (!dense_p2p && !dense_exchange) {
             linear(l.up, x, tmp, dim, hidden, n, false, true);
@@ -2523,12 +2553,22 @@ struct Core {
             peer_linear(peer, l.down_peer, ptmp, pout, hidden, half, n, use_fp32);
             if (dense_p2p) {
                 if (use_sym) {
-                    kernels::p2p_ring2_allreduce_fp32_to_bf16(
-                        static_cast<std::uint64_t*>(peer.ring_in.p),
-                        static_cast<std::uint64_t*>(r0_ring_in.p),
-                        static_cast<const float*>(pout), static_cast<B*>(peer.sym_y.p), n * hidden,
-                        static_cast<const unsigned*>(peer.ring_tag.p), *sym_call,
-                        peer.dense_stream);
+                    if (r1_fuse) {
+                        kernels::p2p_ring2_allreduce_connect<G>(
+                            static_cast<std::uint64_t*>(peer.ring_in.p),
+                            static_cast<std::uint64_t*>(r0_ring_in.p),
+                            static_cast<const float*>(pout), nullptr, r1_fuse->streams,
+                            *r1_fuse->conn, r1_fuse->reads.data(), r1_fuse->read_count, n,
+                            static_cast<const unsigned*>(peer.ring_tag.p), *sym_call,
+                            peer.dense_stream);
+                    } else {
+                        kernels::p2p_ring2_allreduce_fp32_to_bf16(
+                            static_cast<std::uint64_t*>(peer.ring_in.p),
+                            static_cast<std::uint64_t*>(r0_ring_in.p),
+                            static_cast<const float*>(pout), static_cast<B*>(peer.sym_y.p),
+                            n * hidden, static_cast<const unsigned*>(peer.ring_tag.p), *sym_call,
+                            peer.dense_stream);
+                    }
                 } else {
                     p2p_send_up(peer, out_b, eager_dma);
                 }
@@ -2545,11 +2585,20 @@ struct Core {
                     if (extra_wait_ev) {
                         CUDA_CHECK(cudaStreamWaitEvent(stream, extra_wait_ev, 0));
                     }
-                    kernels::p2p_ring2_allreduce_fp32_to_bf16(
-                        static_cast<std::uint64_t*>(r0_ring_in.p),
-                        static_cast<std::uint64_t*>(peers[1].ring_in.p), y0, y, n * hidden,
-                        static_cast<const unsigned*>(r0_ring_tag.p), (*sym_call)++, stream,
-                        extra_r0);
+                    if (r0_fuse) {
+                        kernels::p2p_ring2_allreduce_connect<G>(
+                            static_cast<std::uint64_t*>(r0_ring_in.p),
+                            static_cast<std::uint64_t*>(peers[1].ring_in.p), y0, extra_r0,
+                            r0_fuse->streams, *r0_fuse->conn, r0_fuse->reads.data(),
+                            r0_fuse->read_count, n, static_cast<const unsigned*>(r0_ring_tag.p),
+                            (*sym_call)++, stream);
+                    } else {
+                        kernels::p2p_ring2_allreduce_fp32_to_bf16(
+                            static_cast<std::uint64_t*>(r0_ring_in.p),
+                            static_cast<std::uint64_t*>(peers[1].ring_in.p), y0, y, n * hidden,
+                            static_cast<const unsigned*>(r0_ring_tag.p), (*sym_call)++, stream,
+                            extra_r0);
+                    }
                 } else if (eager_dma) {
                     p2p_wait_up(true);
                     kernels::add_fp32_to_bf16(y, y0, static_cast<const float*>(p2p_r0_recv.p),
@@ -3413,6 +3462,7 @@ struct Core {
                                 peer.dense_stream);
             peer_pending = {};
         };
+        bool sym_preconnected = false;
         const auto layer = [&](std::size_t li, const Layer& l, float* residual, const int* at,
                                int n, int limit) {
             if (l.kind == 'M') {
@@ -3430,23 +3480,62 @@ struct Core {
                 B* px = static_cast<B*>(peer.sym_x.p);
                 B* py = static_cast<B*>(peer.sym_y.p);
                 B* pr = static_cast<B*>(peer.sym_routed.p);
+                auto* pstreams = static_cast<float*>(peer.sym_streams.p);
                 const kernels::Read pmix{pc.first.read, pc.first.norm, px},
                     pffn{pc.second.read, pc.second.norm, px};
-                if (l.kind == 'M') {
-                    peer_connect({pmix}, n);
-                } else if (l.kind == '-') {
-                    peer_connect({pffn}, n);
-                } else {
-                    if (peer_pending.connection) { peer_connect({}, n); }
-                }
+                const auto make_next_fuses = [&](std::size_t nli, const Connection* r0_conn,
+                                                 const Connection* r1_conn, SymFuse& r0f,
+                                                 SymFuse& r1f) {
+                    const Layer& nl  = model.layers[nli];
+                    const auto& npc  = peer.sym_conns[nli];
+                    const kernels::Read n_in =
+                        nl.kind != '-' ? kernels::Read{nl.mixer.read, nl.mixer.norm, x}
+                                       : kernels::Read{nl.ffn.read, nl.ffn.norm, x};
+                    r0f.streams = residual;
+                    r0f.conn    = r0_conn;
+                    if (nl.bank >= 0) {
+                        r0f.reads      = {{{nl.shortcut, nl.pre_norm, routed}, n_in}};
+                        r0f.read_count = 2;
+                    } else {
+                        r0f.reads      = {{n_in, {}}};
+                        r0f.read_count = 1;
+                    }
+                    r1f.streams = pstreams;
+                    r1f.conn    = r1_conn;
+                    if (nl.kind == 'M') {
+                        r1f.reads      = {{{npc.first.read, npc.first.norm, px}, {}}};
+                        r1f.read_count = 1;
+                    } else if (nl.kind == '-') {
+                        r1f.reads      = {{{npc.second.read, npc.second.norm, px}, {}}};
+                        r1f.read_count = 1;
+                    } else {
+                        r1f.read_count = 0;
+                    }
+                };
                 const bool async_moe =
                     l.bank >= 0 && l.kind != '-' && !forked && !ranges.empty() && sym_moe_stream &&
                     peer.moe_stream && (!peer.delivery || peer.delivery->fully_resident());
                 bool async_moe_launched = false;
+                if (!sym_preconnected) {
+                    if (l.kind == 'M') {
+                        peer_connect({pmix}, n);
+                    } else if (l.kind == '-') {
+                        peer_connect({pffn}, n);
+                    } else {
+                        if (peer_pending.connection) { peer_connect({}, n); }
+                    }
+                    if (l.bank >= 0) {
+                        connect(residual,
+                                {{l.shortcut, l.pre_norm, routed},
+                                 l.kind != '-' ? mixer_input : ffn_input},
+                                n);
+                    } else {
+                        connect(residual, {l.kind != '-' ? mixer_input : ffn_input}, n);
+                    }
+                } else {
+                    sym_preconnected = false;
+                }
                 if (l.bank >= 0) {
-                    connect(residual,
-                            {{l.shortcut, l.pre_norm, routed}, l.kind != '-' ? mixer_input : ffn_input},
-                            n);
                     if (forked) {
                         fork_experts(l, routed, n);
                     } else {
@@ -3456,16 +3545,30 @@ struct Core {
                             async_moe_launched = true;
                         }
                     }
-                } else {
-                    connect(residual, {l.kind != '-' ? mixer_input : ffn_input}, n);
                 }
+                constexpr bool can_fuse = (G::hidden % 3 == 0);
                 if (l.kind == 'M') {
-                    mixer(l, parts, x, y, tmp, n, at, limit, &sym_call);
-                    pending      = {&l.mixer, y, nullptr};
-                    peer_pending = {&pc.first, py, nullptr};
-                    if (l.bank >= 0) {
-                        connect(residual, {ffn_input}, n);
-                        peer_connect({pffn}, n);
+                    if (can_fuse && l.bank >= 0) {
+                        SymFuse r0f{residual, &l.mixer, {{ffn_input, {}}}, 1};
+                        SymFuse r1f{pstreams, &pc.first, {{pffn, {}}}, 1};
+                        mixer(l, parts, x, y, tmp, n, at, limit, &sym_call, &r0f, &r1f);
+                        pending      = {};
+                        peer_pending = {};
+                    } else if (can_fuse && l.bank < 0 && li + 1 < model.layers.size()) {
+                        SymFuse r0f{}, r1f{};
+                        make_next_fuses(li + 1, &l.mixer, &pc.first, r0f, r1f);
+                        mixer(l, parts, x, y, tmp, n, at, limit, &sym_call, &r0f, &r1f);
+                        pending          = {};
+                        peer_pending     = {};
+                        sym_preconnected = true;
+                    } else {
+                        mixer(l, parts, x, y, tmp, n, at, limit, &sym_call);
+                        pending      = {&l.mixer, y, nullptr};
+                        peer_pending = {&pc.first, py, nullptr};
+                        if (l.bank >= 0) {
+                            connect(residual, {ffn_input}, n);
+                            peer_connect({pffn}, n);
+                        }
                     }
                 } else if (l.kind != '-') {
                     mixer(l, parts, x, y, tmp, n, at, limit);
@@ -3496,29 +3599,41 @@ struct Core {
                         routed_experts_sym_p2p(l, down, routed, tmp, n);
                         extra_r0 = routed;
                     }
-                    feed_forward(l, x, y, tmp, n, &sym_call, extra_r0, extra_wait_ev);
-                    if (l.bank >= 0 && !extra_r0) {
-                        if (forked) {
-                            join_experts();
-                        } else {
-                            routed_experts(l, down, x, routed, tmp, n);
-                        }
-                        const unsigned cid = sym_call++;
-                        kernels::p2p_ring2_bcast_send_bf16(
-                            static_cast<std::uint64_t*>(peer.ring_in.p), routed, n * hidden,
-                            static_cast<const unsigned*>(r0_ring_tag.p), cid, stream);
-                        {
-                            RankBinding bind(device, 1);
-                            kernels::p2p_ring2_bcast_recv_bf16(
-                                static_cast<std::uint64_t*>(peer.ring_in.p), pr, n * hidden,
-                                static_cast<const unsigned*>(peer.ring_tag.p), cid,
-                                peer.dense_stream);
-                        }
-                        pending      = {&l.ffn, y, routed};
-                        peer_pending = {&pc.second, py, pr};
+                    const bool fuse_ffn = can_fuse && (l.kind == '-' || extra_r0 != nullptr) &&
+                                          li + 1 < model.layers.size();
+                    if (fuse_ffn) {
+                        SymFuse r0f{}, r1f{};
+                        make_next_fuses(li + 1, &l.ffn, &pc.second, r0f, r1f);
+                        feed_forward(l, x, y, tmp, n, &sym_call, extra_r0, extra_wait_ev, &r0f,
+                                     &r1f);
+                        pending          = {};
+                        peer_pending     = {};
+                        sym_preconnected = true;
                     } else {
-                        pending      = {&l.ffn, y, nullptr};
-                        peer_pending = {&pc.second, py, nullptr};
+                        feed_forward(l, x, y, tmp, n, &sym_call, extra_r0, extra_wait_ev);
+                        if (l.bank >= 0 && !extra_r0) {
+                            if (forked) {
+                                join_experts();
+                            } else {
+                                routed_experts(l, down, x, routed, tmp, n);
+                            }
+                            const unsigned cid = sym_call++;
+                            kernels::p2p_ring2_bcast_send_bf16(
+                                static_cast<std::uint64_t*>(peer.ring_in.p), routed, n * hidden,
+                                static_cast<const unsigned*>(r0_ring_tag.p), cid, stream);
+                            {
+                                RankBinding bind(device, 1);
+                                kernels::p2p_ring2_bcast_recv_bf16(
+                                    static_cast<std::uint64_t*>(peer.ring_in.p), pr, n * hidden,
+                                    static_cast<const unsigned*>(peer.ring_tag.p), cid,
+                                    peer.dense_stream);
+                            }
+                            pending      = {&l.ffn, y, routed};
+                            peer_pending = {&pc.second, py, pr};
+                        } else {
+                            pending      = {&l.ffn, y, nullptr};
+                            peer_pending = {&pc.second, py, nullptr};
+                        }
                     }
                 }
                 return;
