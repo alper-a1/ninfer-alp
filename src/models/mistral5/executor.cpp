@@ -650,9 +650,13 @@ struct Core {
         if (m.vision) {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.
-            reserve(pixels, 4 * cells * 8 * 2048 * sizeof(B));
+            // Beside an elastic expert cache, allocate pixels + streamed window slots on-demand
+            // inside encode_tower() so text requests keep ~586 MiB free for res=3 KV headroom.
+            if (!growing) {
+                reserve(pixels, 4 * cells * 8 * 2048 * sizeof(B));
+                memory.vision_encode_bytes = pixels.bytes;
+            }
             if (m.mtp) { reserve(image_input, n * hidden * sizeof(B)); }
-            memory.vision_encode_bytes = pixels.bytes;
             for (auto& seq : sequences) {
                 reserve(seq.image, cells * hidden * sizeof(B));
                 seq.vision_timer.emplace(device, stream);
@@ -663,7 +667,9 @@ struct Core {
                     window->bytes += slot_bytes(*w);
                 }
                 memory.vision_pinned_bytes = window->bytes * std::size(m.vision->blocks);
-                for (auto& slot : window->slot) { reserve(slot, window->bytes); }
+                if (!growing) {
+                    for (auto& slot : window->slot) { reserve(slot, window->bytes); }
+                }
                 memory.vision_window_bytes = 2 * window->bytes;
                 CUDA_CHECK(cudaStreamCreateWithFlags(&window->copy, cudaStreamNonBlocking));
             }
@@ -1848,7 +1854,41 @@ struct Core {
             throw std::invalid_argument("Invalid Mistral 5 image grid");
         }
         auto& tower    = *model.vision;
-        auto* residual = static_cast<B*>(pixels.p);
+        const bool lazy_pix = !pixels.p;
+        const bool lazy_win = window != nullptr && !window->slot[0].p;
+        DeviceBuffer tmp_pixels;
+        struct VisionScratchGuard {
+            Core* self;
+            bool release_win;
+            ~VisionScratchGuard() {
+                if (!self) { return; }
+                (void)ninfer::wait_for_stream(self->stream);
+                if (self->window && self->window->copy) {
+                    (void)ninfer::wait_for_stream(self->window->copy);
+                }
+                if (release_win && self->window) {
+                    for (auto& slot : self->window->slot) { slot = {}; }
+                }
+            }
+        } guard{lazy_pix || lazy_win ? this : nullptr, lazy_win};
+        if (lazy_pix || lazy_win) {
+            const std::size_t pix_bytes = std::size_t(n) * 8 * h * sizeof(B);
+            const std::size_t win_bytes = lazy_win ? 2 * window->bytes : 0;
+            const std::size_t need = pix_bytes + win_bytes + launch_reserve();
+            if (delivery && growing) {
+                std::size_t free = 0, total = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+                while (free < need &&
+                       delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) != 0) {
+                    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+                }
+            }
+            if (lazy_pix) { tmp_pixels = DeviceBuffer(pix_bytes); }
+            if (lazy_win) {
+                for (auto& slot : window->slot) { slot = DeviceBuffer(window->bytes); }
+            }
+        }
+        auto* residual = static_cast<B*>(lazy_pix ? tmp_pixels.p : pixels.p);
         B* x           = residual + n * h;
         B* a           = x + n * h;
         B* b           = a + 3 * n * h;
@@ -1891,6 +1931,16 @@ struct Core {
         linear(tower.input, a, b, hidden, h, n / 4);
         kernels::vision_activation(b, nullptr, hidden * (n / 4), stream);
         linear(tower.output, b, static_cast<B*>(seq.image.p), hidden, hidden, n / 4);
+        if (lazy_pix || lazy_win) {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            if (window && window->copy) { CUDA_CHECK(ninfer::wait_for_stream(window->copy)); }
+            tmp_pixels = {};
+            if (lazy_win && window) {
+                for (auto& slot : window->slot) { slot = {}; }
+            }
+            guard.self = nullptr;
+            if (delivery && growing) { delivery->grow_cache(); }
+        }
     }
 
     // Only the cells occupy image embeddings. Row separators and the image end
@@ -3121,7 +3171,7 @@ struct Core {
             if (can_graph) {
                 const std::uint64_t gkey = base_key | (std::uint64_t(j & 0xFFu) << 16);
                 auto it = draft_batch_graphs.find(gkey);
-                if (it == draft_batch_graphs.end() && draft_batch_graphs.size() < 64) {
+                if (it == draft_batch_graphs.end() && draft_batch_graphs.size() < 64 && ensure_graph_room()) {
                     CUDA_CHECK(ninfer::wait_for_stream(stream));
                     DecodeGraphDefinition def;
                     def.capture(stream, [&] {
@@ -3175,7 +3225,7 @@ struct Core {
                     (static_cast<std::uint32_t>(residency_bits()) << 12) |
                     ((slot & 0xFU) << 8) | static_cast<std::uint32_t>(j & 0xFF);
                 auto it = draft_slot_graphs.find(dkey);
-                if (it == draft_slot_graphs.end() && draft_slot_graphs.size() < 32U) {
+                if (it == draft_slot_graphs.end() && draft_slot_graphs.size() < 32U && ensure_graph_room()) {
                     CUDA_CHECK(ninfer::wait_for_stream(stream));
                     DecodeGraphDefinition def;
                     def.capture(stream, [&] {
@@ -3502,6 +3552,18 @@ struct Core {
         return r0 | (r1 << 1);
     }
 
+    // Keep >= 256 MiB free on Rank 0 before capturing/uploading dynamic CUDA graphs so elastic
+    // res=2 graph captures can never exhaust launch_reserve() under high KV occupancy.
+    bool ensure_graph_room(std::size_t floor_bytes = std::size_t(256) << 20) {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        if (free < floor_bytes && delivery && growing) {
+            delivery->shrink_cache(std::max(floor_bytes - free, std::size_t(128) << 20));
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        }
+        return free >= (std::size_t(128) << 20);
+    }
+
     // The trail slice a verification of `slot` writes inside shared_trail.
     kernels::Trail trail(std::uint32_t slot, std::uint32_t width) {
         auto& s = sequences.at(slot);
@@ -3569,7 +3631,7 @@ struct Core {
                 (static_cast<std::uint32_t>(residency_bits()) << 12) |
                 ((slot & 0xFU) << 8) | static_cast<std::uint32_t>(n & 0xFF);
             auto it = single_slot_graphs.find(skey);
-            if (it == single_slot_graphs.end() && single_slot_graphs.size() < 64U) {
+            if (it == single_slot_graphs.end() && single_slot_graphs.size() < 64U && ensure_graph_room()) {
                 CUDA_CHECK(ninfer::wait_for_stream(stream));
                 DecodeGraphDefinition def;
                 def.capture(stream, [&] {
@@ -3675,7 +3737,7 @@ struct Core {
                 auto it = together_graphs.find(gkey);
                 if (it != together_graphs.end()) {
                     ++tg_hits;
-                } else if (together_graphs.size() < kMaxTogetherGraphs) {
+                } else if (together_graphs.size() < kMaxTogetherGraphs && ensure_graph_room()) {
                     CUDA_CHECK(ninfer::wait_for_stream(stream));
                     DecodeGraphDefinition def;
                     def.capture(stream, [&] {

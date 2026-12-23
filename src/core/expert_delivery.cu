@@ -705,9 +705,18 @@ struct ExpertDelivery::Impl {
             const std::uint64_t free = device_free();
             return free > options.keep_free_bytes ? free - options.keep_free_bytes : 0;
         };
-        // Banks before the cache: every miss lands in one. A second bank is dropped before the
-        // last one, and an explicit cache keeps its size by dropping the second bank first.
+        // Banks before the cache: every miss lands in one. Skip banks altogether when the cache is
+        // non-elastic and holds 100% of this rank's experts permanently (reclaims ~1.7 GiB on peer).
         std::uint32_t bank_count = options.banks;
+        std::uint64_t all_cache_bytes = 0;
+        for (const auto& pool : pools) {
+            all_cache_bytes = checked_add(all_cache_bytes, backing(pool, pool.capacity));
+        }
+        all_cache_bytes =
+            checked_add(all_cache_bytes, cache_granule - 1) / cache_granule * cache_granule;
+        if (!options.elastic && !options.cache_bytes && all_cache_bytes <= available()) {
+            bank_count = 0;
+        }
         std::uint64_t explicit_cache = 0;
         if (options.cache_bytes) {
             const auto counts =
@@ -720,7 +729,7 @@ struct ExpertDelivery::Impl {
         while (bank_count > 1 && bank_count * physical(bank_bytes) + explicit_cache > available()) {
             --bank_count;
         }
-        if (physical(bank_bytes) > available()) {
+        if (bank_count > 0 && physical(bank_bytes) > available()) {
             throw DeviceMemoryExhausted(short_of("a layer bank of the experts the cache lacks",
                                                  physical(bank_bytes), available(), options));
         }
@@ -735,7 +744,7 @@ struct ExpertDelivery::Impl {
         // A narrow call routes fewer than half a layer's experts, so one lent bank whose slots
         // number at least that many always has a slot for a miss that its call does not route.
         bank_lent.assign(bank_count, 0);
-        if (options.lend_banks && 2 * (bank_bytes / slot_bytes) >= max_experts) {
+        if (bank_count > 0 && options.lend_banks && 2 * (bank_bytes / slot_bytes) >= max_experts) {
             per_bank = std::uint32_t(bank_bytes / slot_bytes);
             lent_slots.resize(std::size_t(per_bank) * bank_count);
             for (auto& slot : lent_slots) { slot.written.assign(slot_offset.size(), 0); }
