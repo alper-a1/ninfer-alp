@@ -483,8 +483,6 @@ struct ExpertDelivery::Impl {
     // experts are replaced only while a request is served, never one it routes.
     std::int64_t previous_layer = -1;
     bool previous_wide          = false;
-    // A prompt's routes joined the tier (top_k): the next narrow call settles the cache.
-    bool settle_pending         = false;
     std::size_t call_layer      = 0;
     int call_bank               = 0;
     bool call_wide              = false;
@@ -2015,12 +2013,6 @@ struct ExpertDelivery::Impl {
         // after it, carry the round's evictions before any later layer runs.
         const auto learn = [&] {
             if (wide) { return; }
-            if (settle_pending) {
-                // The first narrow call after a prompt: every swap its routes call for.
-                settle_pending = false;
-                set_free();
-                apply_swaps(tier->settle(), delta);
-            }
             if (new_pass) { round(delta); }
             last_narrow = std::int64_t(li);
             std::lock_guard lock(mutex);
@@ -2105,12 +2097,6 @@ struct ExpertDelivery::Impl {
         }
         const std::size_t li = call_layer;
         auto& layer = layers[li];
-        if (options.top_k != 0 && pool_of(li).count != 0) {
-            std::lock_guard lock(mutex);
-            tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
-                         float(options.top_k));
-            settle_pending = true;
-        }
         if (pool_of(li).count != 0 && call_bank >= 0) {
             const auto& bank = bank_state[std::size_t(call_bank)];
             std::vector<std::int32_t> candidates;
