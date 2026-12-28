@@ -75,7 +75,7 @@ host experts and full 1M context are mandatory (no short-context
 
 > [!IMPORTANT]
 > **Every number in this section was measured under a hard 200 W cap per GPU**
-> (enforced on both GPUs by UUID on the target host), at checkpoint `7a37d9178`
+> (enforced on both GPUs by UUID on the target host), at checkpoint `d20096487`
 > with `--tensor-split 47,53`, `fp8` KV (`K8` floor), `--max-concurrency 4`,
 > `--max-context 1048576`. **Prefill speed is heavily power-sensitive:** raising
 > the cap (e.g. to 250 W) or removing it will move prefill tok/s materially —
@@ -91,10 +91,10 @@ host experts and full 1M context are mandatory (no short-context
 | 2K decode, `c=2` | **236.7 tok/s** (233.2 wall) |
 | 2K decode, `c=3` | **302.0 tok/s** (284.5 wall) |
 | 2K decode, `c=4` | **330.0 tok/s** (318.8 wall) |
-| Cold prefill, 16K prompt | **3,690 tok/s** |
-| Cold prefill, 64K prompt | **3,680 tok/s** |
-| Cold prefill, 128K prompt | **3,548 tok/s** |
-| Cold prefill, 256K prompt | **3,369 tok/s** |
+| Cold prefill, 16K prompt | **3,792 tok/s** |
+| Cold prefill, 64K prompt | **3,677 tok/s** |
+| Cold prefill, 128K prompt | **3,562 tok/s** |
+| Cold prefill, 256K prompt | **3,490 tok/s** |
 | ~487K resident KV, `res=2`, `c=4` | **303.6 tok/s aggregate**, prefill 3,465.5 tok/s, `together_graphs` 100% |
 
 ### Live telemetry (real sessions, 200 W)
@@ -115,9 +115,10 @@ above (158.4 / 116.6 / 94.8 / 79.7 tok/s per user at c=1..4), including at
 
 | Gate | Result |
 |---|---|
-| Dual-path perplexity (decode, `--context 16`) | **PASS** — 218.673077 @ 500.0 tok/s; **in line with upstream NInfer-all** (1-ULP parity with the reference build, no measurable quality regression) |
-| Dual-path perplexity (prefill, `--context 2048`, TP=2) | **PASS** — 5.116177 @ 1,304.4 tok/s; **in line with upstream NInfer-all** |
-| 3-point needle (32K/128K/240K @ 50%) | **3/3 FOUND** — 39.5K / 155.5K / 296.0K, 3,517 / 3,411 / 3,215 tok/s prefill, 152 / 140 / 145 tok/s decode |
+| Upstream `perplexity-1m` (`--quick`, `4096/2048`, **258,738 scored tokens**, 4 domains, `fp8` KV) | **PASS — `4.360672`** (`wikitext` `5.9000`, `pg19` `7.1678`, `zhwiki` `4.5403`, `ninfer_code` `1.7544`; `774.0 tok/s`) vs upstream `iamwavecut/ninfer-all` reference **`4.361330`** (RTX 5090) / **`4.361083`** (RTX 3090) — **1:1 upstream parity (`-0.015%` / `-0.009%`)** |
+| Dual-path perplexity (decode, `--context 16`, 540 tok) | **PASS** — `217.443519` (`mean_nll 5.381939`) @ `500.3 tok/s` |
+| Dual-path perplexity (prefill, `--context 2048`, TP=2, 4,094 tok) | **PASS** — `5.115857` (`mean_nll 1.632345`) @ `1,303.4 tok/s` |
+| 3-point needle (32K/128K/240K @ 50%) | **3/3 FOUND** — 39.5K / 153.1K / 295.5K, **3,651 / 3,420 / 3,230 tok/s** prefill, 155 / 144 / 136 tok/s decode (`0/0` ECC) |
 | S3 OpenCode replay, `res=2` | `together_graphs` **100.0%** (38,145/38,145, zero non-graph) |
 
 ## How this fork differs from upstream — in brief
@@ -187,7 +188,7 @@ build-sm70/apps/ninfer-calibrate --device 1
 
 Requirements: 2× V100/V100S 32 GB with working PCIe P2P, ~128 GB RAM (host
 experts/KV live there), CMake 3.28+, Ninja, GCC/G++, Meson, NASM, zlib/zstd.
-Code checkpoint `7a37d9178` (61 commits over upstream merge-base `474a055`);
+Code checkpoint `d20096487` (78 commits over upstream merge-base `474a055`, incl. 2026-12-28 selective upstream cherry-picks through `2026-12-27.20`);
 the model artifact (56.9 GiB `.ninfer`, SHA-256 `338618b4…f4792`) is not in this repo.
 
 ## Licensing
