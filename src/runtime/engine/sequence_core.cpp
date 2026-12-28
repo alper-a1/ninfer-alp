@@ -9,7 +9,6 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/file_read_error.h"
-#include "core/host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -846,8 +845,6 @@ struct SequenceCore<Instance>::Impl {
                 check_progress();
                 if (worked) { recoveries.record_success(); }
             } catch (const FileReadError&) {
-                recover_or_fail(std::current_exception());
-            } catch (const HostCopyRefused&) {
                 recover_or_fail(std::current_exception());
             } catch (...) {
                 // The device may be in an unknown state, so the Engine fails with every request.
