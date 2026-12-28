@@ -276,7 +276,6 @@ struct Projection {
     bool relu2 = false;
 };
 
-inline constexpr int projection_parts = 6, projection_tokens = 16;
 static_assert(piece_tokens >= projection_tokens);
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
