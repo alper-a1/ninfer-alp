@@ -165,7 +165,8 @@ public:
     std::uint32_t draft_tokens() const { return options().mtp_tokens; }
 
     void draft(std::span<const std::uint32_t> slots, std::span<const int> anchors,
-               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence);
+               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence,
+               float floor = 0.0F);
 
     std::uint32_t verify_tokens() const {
         return std::max(options().lookup_tokens, options().mtp_tokens);

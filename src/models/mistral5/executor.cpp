@@ -3446,7 +3446,8 @@ struct Core {
         join_dense_p2p();
     }
 
-    void propose_batch(Indices slots, Tokens anchors, int steps, int* result, float* confidence) {
+    void propose_batch(Indices slots, Tokens anchors, int steps, int* result, float* confidence,
+                       float floor) {
         const int b = int(slots.size());
         std::array<Part, kernels::projection_tokens> parts{};
         for (int i = 0; i < b; ++i) {
@@ -3475,7 +3476,15 @@ struct Core {
                 base_key |= std::uint64_t(slots[i] & 0xFu) << (i * 4);
             }
         }
+        constexpr std::size_t kMaxDraftB = kernels::projection_tokens;
+        auto* token                      = static_cast<int*>(drafted->data());
+        auto* log = static_cast<float*>(drafted->data()) + options.mtp_tokens * kMaxDraftB;
+        std::fill_n(result, std::size_t(steps) * b, 0);
+        std::fill_n(confidence, std::size_t(steps) * b, 0.0F);
+        std::vector<bool> open(std::size_t(b), true);
+        int read = 0;
         for (int j = 0; j < steps; ++j) {
+            bool launched_graph = false;
             if (can_graph) {
                 const std::uint64_t gkey = base_key | (std::uint64_t(j & 0xFFu) << 16);
                 auto it = draft_batch_graphs.find(gkey);
@@ -3492,31 +3501,35 @@ struct Core {
                 }
                 if (it != draft_batch_graphs.end()) {
                     it->second.launch(stream);
-                    continue;
+                    launched_graph = true;
                 }
             }
-            int limit = 0;
-            for (int i = 0; i < b; ++i) { limit = std::max(limit, at[std::size_t(j) * b + i] + 1); }
-            draft_step_batch(Parts(parts).first(b), b, j, limit);
-        }
-        constexpr std::size_t kMaxDraftB = kernels::projection_tokens;
-        auto* token                      = static_cast<int*>(drafted->data());
-        auto* log = static_cast<float*>(drafted->data()) + options.mtp_tokens * kMaxDraftB;
-        const std::size_t total = std::size_t(steps) * b;
-        CUDA_CHECK(cudaMemcpyAsync(token, ids + b, sizeof(int) * total, cudaMemcpyDeviceToHost,
-                                   stream));
-        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * total,
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        for (int i = 0; i < b; ++i) {
-            for (int j = 0; j < steps; ++j) {
-                result[i * steps + j]     = token[j * b + i];
-                confidence[i * steps + j] = std::exp(log[j * b + i]);
+            if (!launched_graph) {
+                int limit = 0;
+                for (int i = 0; i < b; ++i) { limit = std::max(limit, at[std::size_t(j) * b + i] + 1); }
+                draft_step_batch(Parts(parts).first(b), b, j, limit);
             }
+            if (floor <= 0.0F && j + 1 < steps) { continue; }
+            const std::size_t first = std::size_t(read) * b, count = std::size_t(j + 1 - read) * b;
+            CUDA_CHECK(cudaMemcpyAsync(token + first, ids + b + first, sizeof(int) * count,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(log + first, static_cast<float*>(draft_probs.p) + first,
+                                       sizeof(float) * count, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            for (; read <= j; ++read) {
+                for (int i = 0; i < b; ++i) {
+                    const float p             = std::exp(log[read * b + i]);
+                    result[i * steps + read]     = token[read * b + i];
+                    confidence[i * steps + read] = p;
+                    open[i]                      = open[i] && p > floor;
+                }
+            }
+            if (floor > 0.0F && std::ranges::find(open, true) == open.end()) { break; }
         }
     }
 
-    void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
+    void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence,
+                 float floor) {
         auto& seq = sequences.at(slot);
         back(seq, seq.position + std::uint32_t(steps));
         std::array<int, kSpanChunks> at{};
@@ -3525,6 +3538,11 @@ struct Core {
         CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+        auto* token = static_cast<int*>(drafted->data());
+        auto* log   = static_cast<float*>(drafted->data()) + options.mtp_tokens;
+        std::fill_n(result, steps, 0);
+        std::fill_n(confidence, steps, 0.0F);
+        int read = 0;
         for (int j = 0; j < steps; ++j) {
             if (slot == 0 && graphs_valid() && std::size_t(j) < draft_graphs.size()) {
                 draft_graphs[j].launch(stream);
@@ -3552,18 +3570,22 @@ struct Core {
             } else {
                 draft_step(seq, j, at[j] + 1);
             }
+            if (floor <= 0.0F && j + 1 < steps) { continue; }
+            const int count = j + 1 - read;
+            CUDA_CHECK(cudaMemcpyAsync(token + read, ids + 1 + read, sizeof(int) * count,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(log + read, static_cast<float*>(draft_probs.p) + read,
+                                       sizeof(float) * count, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            bool stop = false;
+            for (; read <= j; ++read) {
+                const float p    = std::exp(log[read]);
+                result[read]     = token[read];
+                confidence[read] = p;
+                if (floor > 0.0F && p <= floor) { stop = true; }
+            }
+            if (stop) { break; }
         }
-        // A copy to pageable memory waits for the stream inside the driver, with the driver's lock:
-        // the expert service, whose copies the graphs wait for, could then create no event.
-        auto* token = static_cast<int*>(drafted->data());
-        auto* log   = static_cast<float*>(drafted->data()) + options.mtp_tokens;
-        CUDA_CHECK(
-            cudaMemcpyAsync(token, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * steps,
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        std::copy_n(token, steps, result);
-        std::transform(log, log + steps, confidence, [](float p) { return std::exp(p); });
     }
 
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
@@ -4730,10 +4752,10 @@ Tensor Executor::logits(std::uint32_t rows) const {
 }
 
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
-                     std::span<float> confidence) {
+                     std::span<float> confidence, float floor) {
     (*impl_)([&](auto& p) {
         if (slots.size() == 1) {
-            p.propose(slots[0], anchors[0], int(steps), drafts.data(), confidence.data());
+            p.propose(slots[0], anchors[0], int(steps), drafts.data(), confidence.data(), floor);
             return;
         }
         for (std::size_t off = 0; off < slots.size();) {
@@ -4741,10 +4763,10 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
                 std::min<std::size_t>(slots.size() - off, kernels::projection_tokens);
             if (chunk == 1) {
                 p.propose(slots[off], anchors[off], int(steps), drafts.data() + off * steps,
-                          confidence.data() + off * steps);
+                          confidence.data() + off * steps, floor);
             } else {
                 p.propose_batch(slots.subspan(off, chunk), anchors.subspan(off, chunk), int(steps),
-                                drafts.data() + off * steps, confidence.data() + off * steps);
+                                drafts.data() + off * steps, confidence.data() + off * steps, floor);
             }
             off += chunk;
         }

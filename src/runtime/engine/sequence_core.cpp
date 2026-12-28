@@ -2956,6 +2956,12 @@ struct SequenceCore<Instance>::Impl {
             }
             instance.executor->draft(sequences, anchors, steps, drafted, confidence, samplers);
             NINFER_CUDA_STAGE("draft");
+        } else if constexpr (requires {
+                                 instance.executor->draft(sequences, anchors, steps, drafted,
+                                                          confidence, draft_floor);
+                             }) {
+            instance.executor->draft(sequences, anchors, steps, drafted, confidence, draft_floor);
+            NINFER_CUDA_STAGE("draft");
         } else if constexpr (requires { instance.executor->draft(sequences, anchors, steps, drafted, confidence); }) {
             instance.executor->draft(sequences, anchors, steps, drafted, confidence);
             NINFER_CUDA_STAGE("draft");
