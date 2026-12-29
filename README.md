@@ -75,51 +75,72 @@ host experts and full 1M context are mandatory (no short-context
 
 > [!IMPORTANT]
 > **Every number in this section was measured under a hard 200 W cap per GPU**
-> (enforced on both GPUs by UUID on the target host), at checkpoint `d20096487`
-> with `--tensor-split 47,53`, `fp8` KV (`K8` floor), `--max-concurrency 4`,
-> `--max-context 1048576`. **Prefill speed is heavily power-sensitive:** raising
-> the cap (e.g. to 250 W) or removing it will move prefill tok/s materially —
-> and decode to a lesser extent. The power cap is part of the reproducible
-> configuration; never compare these numbers against uncapped/300 W runs
-> without stating the power limit.
+> (enforced on both GPUs by UUID), with `--tensor-split 47,53`, `fp8` KV
+> (`K8` floor), `--max-concurrency 4`, `--max-context 1048576`. Prefill speed is
+> heavily power-sensitive; do not compare against uncapped/250 W runs without
+> stating the cap. Synthetic/quality rows carry their measurement checkpoint.
 
 ### Throughput
 
 | Probe | Result (200 W/GPU) |
 |---|---|
-| 2K decode, `c=1` (pure aggregate) | **160.2 tok/s** (158.4 wall) |
-| 2K decode, `c=2` | **236.7 tok/s** (233.2 wall) |
-| 2K decode, `c=3` | **302.0 tok/s** (284.5 wall) |
-| 2K decode, `c=4` | **330.0 tok/s** (318.8 wall) |
-| Cold prefill, 16K prompt | **3,792 tok/s** |
-| Cold prefill, 64K prompt | **3,677 tok/s** |
-| Cold prefill, 128K prompt | **3,562 tok/s** |
-| Cold prefill, 256K prompt | **3,490 tok/s** |
-| ~487K resident KV, `res=2`, `c=4` | **303.6 tok/s aggregate**, prefill 3,465.5 tok/s, `together_graphs` 100% |
+| 2K decode, `c=1` (pure / wall) | **157.6 / 155.9 tok/s** |
+| 2K decode, `c=2` (pure / wall) | **238.5 / 234.6 tok/s** |
+| 2K decode, `c=3` (pure / wall) | **278.6 / 272.5 tok/s** |
+| 2K decode, `c=4` (pure / wall) | **327.8 / 321.6 tok/s** |
+| Cold prefill, 16K / 64K / 128K / 256K (`d20096487`) | **3,792 / 3,677 / 3,562 / 3,490 tok/s** |
 
-### Live telemetry (real sessions, 200 W)
+### Live telemetry — combined `123e1b240` (3,385 requests, 200 W)
 
-Passive snapshots of real concurrent sessions against this checkpoint (mixed
-prompts, cache hits and tool calls — not controlled synthetic benchmarks):
+Passive JSONL across two launches — 2026-12-28 03:00–13:55 UTC (1,326) and
+2026-12-28 23:23–2026-12-29 07:18 UTC (2,059). Mixed real sessions, cache hits,
+tool calls and long prompts; **not** a controlled synthetic benchmark. Request
+IDs reset on relaunch.
 
-| Live run | Result |
+| Metric | Result |
 |---|---|
-| 2026-12-24 morning run, 01:05–01:48 UTC (241 requests, 0 cancelled/failed) | decode medians by peak concurrency **c=1 146.0 / c=2 122.2 / c=3 102.1 / c=4 76.3 tok/s per user**; overall med **86.0** / p10 **62.0** tok/s; 54.9% draft acceptance; 97.9% prompt-weighted cache; `tg_ng=0` |
-| 2026-12-23 run, 1,055 requests, KV up to 27% of physical capacity | c=4 median **75.0 tok/s per user** (p10 47.0 under the heaviest mix); `together_graphs` 100%; overall med 97.1 / p10 57.6 tok/s |
+| Completed / cancelled / failed | **3,385 / 0 / 0** (zero KV, queue, context-pressure, or recovery failures) |
+| Prompt-weighted cache | **98.15%** (598.2M / 609.5M prompt tokens); 47.1% draft acceptance |
+| Decode med / p10 / out-weighted | **126.6 / 69.5 / 95.6 tok/s** |
+| Graphs / residency | **`tg_ng=0`**, `non_graph=0`; `res=2` 95.0%; device KV max **31.7%** of physical |
+| Effective prefill (`>15K` uncached, n=222) | **1,772 tok/s** median; max queue **1.5 s**; worst completed TTFT **114.5 s**, no ~300 s timeouts |
 
-Live per-user medians sit in the same ballpark as the synthetic 2K wall ladder
-above (158.4 / 116.6 / 94.8 / 79.7 tok/s per user at c=1..4), including at
-`res=2` with KV well beyond the `res=3` ceiling.
+| Concurrency proxy | n | Live med / p10 | Live out-wtd | Synthetic 2K wall per-user |
+|---:|---:|---:|---:|---:|
+| c=1 | 1,201 | **171.3 / 129.0** | 153.0 | 155.9 |
+| c=2 | 1,162 | **122.1 / 87.5** | 105.0 | 117.3 |
+| c=3 | 587 | **83.0 / 52.8** | 68.5 | 90.8 |
+| c=4 | 435 | **77.3 / 50.4** | 68.1 | 80.4 |
+
+Live medians are **110% / 104% / 91% / 96%** of the synthetic wall per-user
+rates at c=1..4. `peak_conc` includes prefill overlap, so this is a workload
+comparison, not a paired A/B. For c=4, 79/435 were multi-prefill, 111/435
+paced, and 329/435 had ≥500K KV; single-prefill c=4 median was **79.4 tok/s**
+vs **57.0** for multi-prefill.
+
+### Effective prefill (prompt refill) during decode concurrency
+
+`dec_start` = active decoding sequences when the prefill started; `pp_eff` =
+uncached tokens / TTFT (includes queue and pacing). The last column is a 5 s
+window cross-check of aggregate prefill tok/s on windows with ≥4K prefill
+tokens and one active prefill. Isolated zero-decoder cold prefill reference:
+**3,792 / 3,677 / 3,562 / 3,490 tok/s** at 16K / 64K / 128K / 256K.
+
+| Active decoders at prefill start | `>2K` uncached n | Refill med (`>2K`) | `>15K` uncached n | Refill med (`>15K`) | 5 s aggregate prefill med |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 336 | **3,074 tok/s** | 80 | **3,123 tok/s** | **2,050 tok/s** (n=185) |
+| 1 | 291 | **1,801 tok/s** | 82 | **1,621 tok/s** | **1,740 tok/s** (n=312) |
+| 2 | 150 | **1,480 tok/s** | 50 | **1,544 tok/s** | **1,540 tok/s** (n=279) |
+| 3 | 47 | **1,428 tok/s** | 10 | **1,289 tok/s** | **1,120 tok/s** (n=43) |
 
 ### Quality gates
 
 | Gate | Result |
 |---|---|
-| Upstream `perplexity-1m` (`--quick`, `4096/2048`, **258,738 scored tokens**, 4 domains, `fp8` KV) | **PASS — `4.360672`** (`wikitext` `5.9000`, `pg19` `7.1678`, `zhwiki` `4.5403`, `ninfer_code` `1.7544`; `774.0 tok/s`) vs upstream `iamwavecut/ninfer-all` reference **`4.361330`** (RTX 5090) / **`4.361083`** (RTX 3090) — **1:1 upstream parity (`-0.015%` / `-0.009%`)** |
-| Dual-path perplexity (decode, `--context 16`, 540 tok) | **PASS** — `217.443519` (`mean_nll 5.381939`) @ `500.3 tok/s` |
-| Dual-path perplexity (prefill, `--context 2048`, TP=2, 4,094 tok) | **PASS** — `5.115857` (`mean_nll 1.632345`) @ `1,303.4 tok/s` |
-| 3-point needle (32K/128K/240K @ 50%) | **3/3 FOUND** — 39.5K / 153.1K / 295.5K, **3,651 / 3,420 / 3,230 tok/s** prefill, 155 / 144 / 136 tok/s decode (`0/0` ECC) |
-| S3 OpenCode replay, `res=2` | `together_graphs` **100.0%** (38,145/38,145, zero non-graph) |
+| Upstream `perplexity-1m --quick` (`4096/2048`, 258,738 scored tokens, `fp8` KV) | **PASS — `4.360672`** vs upstream `4.361330` (RTX 5090) / `4.361083` (RTX 3090) — 1:1 parity (`d20096487`) |
+| Dual-path perplexity (decode / prefill) | **PASS** — `217.443519` (`@500.3 tok/s`) / `5.115857` (`@1,303.4 tok/s`) (`d20096487`; `a3dc42aa6` `217.449202` / `5.110144`) |
+| 3-point needle (32K/128K/240K @ 50%) | **3/3 FOUND** — `3,651 / 3,420 / 3,230 tok/s` prefill, `155 / 144 / 136 tok/s` decode (`d20096487`) |
+| S3 OpenCode replay, `res=2` | **`together_graphs` 100.0%** (38,145/38,145, `7a37d9178`); `#1453` A/B: `58/59` vs `33/34`, decode median `+33.9%`, c=4 `+36%` (`123e1b240`) |
 
 ## How this fork differs from upstream — in brief
 
@@ -188,7 +209,7 @@ build-sm70/apps/ninfer-calibrate --device 1
 
 Requirements: 2× V100/V100S 32 GB with working PCIe P2P, ~128 GB RAM (host
 experts/KV live there), CMake 3.28+, Ninja, GCC/G++, Meson, NASM, zlib/zstd.
-Code checkpoint `d20096487` (78 commits over upstream merge-base `474a055`, incl. 2026-12-28 selective upstream cherry-picks through `2026-12-27.20`);
+Code checkpoint `123e1b240` (82 commits over upstream merge-base `474a055`, incl. 2026-12-28 selective upstream cherry-picks through `2026-12-27.20` and `#1452/#1453/#1441`);
 the model artifact (56.9 GiB `.ninfer`, SHA-256 `338618b4…f4792`) is not in this repo.
 
 ## Licensing
