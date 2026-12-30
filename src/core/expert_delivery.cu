@@ -2752,6 +2752,16 @@ bool ExpertDelivery::preload_all() {
 
 bool ExpertDelivery::fully_resident() const noexcept { return impl_->all_resident; }
 
+std::pair<std::uint64_t, std::uint64_t> ExpertDelivery::cache_slots() const noexcept {
+    std::lock_guard lock(impl_->mutex);
+    std::uint64_t backed = 0, total = 0;
+    for (const auto& pool : impl_->pools) {
+        backed += pool.count;
+        total += pool.capacity;
+    }
+    return {backed, total};
+}
+
 std::vector<std::vector<std::uint64_t>> ExpertDelivery::totals() const {
     std::lock_guard lock(impl_->mutex);
     std::vector<std::vector<std::uint64_t>> out;

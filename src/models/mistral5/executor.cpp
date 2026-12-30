@@ -4664,6 +4664,27 @@ Executor::TelemetrySnapshot Executor::telemetry_snapshot() const {
         s.tg_captures   = p.tg_captures;
         s.tg_non_graph  = p.tg_non_graph;
         s.tg_row_splits = p.tg_row_splits;
+        auto add_delivery = [&](const ExpertDelivery* d, std::uint64_t& c, std::uint64_t& t) {
+            if (!d) { return; }
+            const auto [backed, total] = d->cache_slots();
+            c = backed;
+            t = total;
+            const auto st = d->stats();
+            s.exp_hits += st.hits;
+            s.exp_misses += st.misses;
+            s.exp_cpu_experts += st.cpu_experts;
+            s.exp_bank_reuses += st.bank_reuses;
+            s.exp_lent_admissions += st.lent_admissions;
+            s.exp_lent_evictions += st.lent_evictions;
+            s.exp_read_bytes += st.read_bytes;
+            s.exp_copied_bytes += st.copied_bytes;
+            s.exp_promoted_bytes += st.promoted_bytes;
+            s.exp_service_seconds += st.service_seconds;
+        };
+        add_delivery(p.delivery.get(), s.r0_cached_slots, s.r0_total_slots);
+        if (p.peers.size() > 1) {
+            add_delivery(p.peers[1].delivery.get(), s.r1_cached_slots, s.r1_total_slots);
+        }
         return s;
     });
 }

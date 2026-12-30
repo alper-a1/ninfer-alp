@@ -2,6 +2,7 @@
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
 #include "runtime/engine/prefill_policy.h"
+#include "runtime/engine/trace_writer.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -130,6 +131,13 @@ struct SequenceCore<Instance>::Request {
     std::uint64_t kv_tok_start     = 0;
     std::uint64_t tg_hits_start    = 0;
     std::uint64_t tg_ng_start      = 0;
+    std::uint64_t r0_cached_start  = 0;
+    std::uint64_t exp_m_start      = 0;
+    std::uint64_t exp_rb_start     = 0;
+    std::uint64_t exp_cpu_start    = 0;
+    std::uint64_t exp_br_start     = 0;
+    const char* src_cache          = "cold";
+    std::string pfx_hashes;
     Clock::time_point last_tok_ts{};
     std::vector<float> tok_gaps_ms;
     ResolvedRequestOptions options;
@@ -368,11 +376,20 @@ struct SequenceCore<Instance>::Impl {
     double decode_round_ns                = 20000000.0;
     double decode_burst_ns                = 0.0;
     std::shared_ptr<Request> prefill_ev_req;
-    // Always-on bounded JSONL trace (NINFER_TRACE_JSONL, rotated at 50 MiB x 4).
-    std::string trace_path;
-    std::FILE* trace_fp            = nullptr;
-    std::uint64_t trace_bytes      = 0;
-    static constexpr std::uint64_t kTraceRotateBytes = 50ULL * 1024ULL * 1024ULL;
+    std::uint32_t prefill_ev_slot        = 0;
+    std::uint32_t prefill_ev_pos         = 0;
+    std::uint32_t prefill_ev_planned     = 0;
+    std::uint32_t prefill_ev_dec_active  = 0;
+    std::uint32_t prefill_ev_pf_wait     = 0;
+    bool prefill_ev_paced                = false;
+    double prefill_ev_wall_ms            = 0.0;
+    double prefill_ev_dec_burst_ms       = 0.0;
+    Clock::time_point prefill_ev_start_ts{};
+    typename Instance::Executor::TelemetrySnapshot prefill_ev_snap_before{};
+    Clock::time_point engine_start_ts    = Clock::now();
+    // Always-on async bounded JSONL traces (req + high-res step events).
+    runtime::AsyncJsonlWriter trace_writer;
+    runtime::AsyncJsonlWriter step_trace_writer;
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
@@ -545,13 +562,27 @@ struct SequenceCore<Instance>::Impl {
         CUDA_CHECK(cudaEventCreate(&prefill_ev_end));
         if (const char* env_trace = std::getenv("NINFER_TRACE_JSONL")) {
             if (env_trace[0] != '\0') {
-                trace_path = env_trace;
-                trace_fp   = std::fopen(trace_path.c_str(), "ab");
-                if (trace_fp) {
-                    std::fseek(trace_fp, 0, SEEK_END);
-                    const long pos = std::ftell(trace_fp);
-                    trace_bytes    = pos > 0 ? static_cast<std::uint64_t>(pos) : 0ULL;
+                std::uint64_t max_mib = 50ULL;
+                if (const char* e = std::getenv("NINFER_TRACE_MAX_MIB")) {
+                    const long v = std::strtol(e, nullptr, 10);
+                    if (v >= 1 && v <= 4096) { max_mib = static_cast<std::uint64_t>(v); }
                 }
+                trace_writer.open(env_trace, max_mib * 1024ULL * 1024ULL, 4, 4096);
+            }
+        }
+        if (const char* env_steps = std::getenv("NINFER_TRACE_STEPS_JSONL")) {
+            if (env_steps[0] != '\0') {
+                std::uint64_t max_mib = 512ULL;
+                int max_files         = 8;
+                if (const char* e = std::getenv("NINFER_TRACE_STEPS_MAX_MIB")) {
+                    const long v = std::strtol(e, nullptr, 10);
+                    if (v >= 1 && v <= 4096) { max_mib = static_cast<std::uint64_t>(v); }
+                }
+                if (const char* e = std::getenv("NINFER_TRACE_STEPS_FILES")) {
+                    const long v = std::strtol(e, nullptr, 10);
+                    if (v >= 1 && v <= 32) { max_files = static_cast<int>(v); }
+                }
+                step_trace_writer.open(env_steps, max_mib * 1024ULL * 1024ULL, max_files, 16384);
             }
         }
         load_sampling_kernels();
@@ -571,7 +602,8 @@ struct SequenceCore<Instance>::Impl {
         if (worker.joinable()) { worker.join(); }
         if (prefill_ev_start) { cudaEventDestroy(prefill_ev_start); }
         if (prefill_ev_end) { cudaEventDestroy(prefill_ev_end); }
-        if (trace_fp) { std::fclose(trace_fp); trace_fp = nullptr; }
+        trace_writer.close();
+        step_trace_writer.close();
     }
 
     [[nodiscard]] std::size_t mask_words() const noexcept { return (std::size_t(domain) + 31) / 32; }
@@ -1157,12 +1189,39 @@ struct SequenceCore<Instance>::Impl {
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
         store.trim(lineages[s], executor.take_image_floor(s));
+        const auto t0 = Clock::now();
+        const auto sb = step_trace_writer.enabled() ? executor.telemetry_snapshot()
+                                                    : typename Instance::Executor::TelemetrySnapshot{};
         const auto bytes = store.put(
             tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
             });
         if (!bytes) { return; }
+        if (step_trace_writer.enabled()) {
+            const auto t1 = Clock::now();
+            const auto sa = executor.telemetry_snapshot();
+            std::uint32_t dec_n = 0, pf_n = 0;
+            for (const Slot& sl : slots) {
+                if (!sl.request) { continue; }
+                if (sl.request->decoding) { ++dec_n; } else { ++pf_n; }
+            }
+            char buf[512];
+            const int n = std::snprintf(
+                buf, sizeof(buf),
+                "{\"ev\":\"d2h\",\"t_ns\":%lld,\"slot\":%u,\"kv_tok\":%u,\"bytes\":%zu,"
+                "\"wall_ms\":%.2f,\"res_b\":%u,\"res_a\":%u,\"r0_cb\":%llu,\"r0_ca\":%llu,"
+                "\"kv_after\":%llu,\"dec_a\":%u,\"pf_a\":%u}\n",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - engine_start_ts).count()),
+                s, position, *bytes, seconds(t0, t1) * 1e3,
+                sb.residency_mask, sa.residency_mask,
+                static_cast<unsigned long long>(sb.r0_cached_slots),
+                static_cast<unsigned long long>(sa.r0_cached_slots),
+                static_cast<unsigned long long>(sa.kv_tokens), dec_n, pf_n);
+            if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+                step_trace_writer.write(buf, static_cast<std::size_t>(n));
+            }
+        }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
         stats.state_d2h_bytes += *bytes;
@@ -1188,11 +1247,38 @@ struct SequenceCore<Instance>::Impl {
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media) {
         auto& executor   = *instance.executor;
+        const auto t0 = Clock::now();
+        const auto sb = step_trace_writer.enabled() ? executor.telemetry_snapshot()
+                                                    : typename Instance::Executor::TelemetrySnapshot{};
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const typename Instance::Image& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }
+        if (step_trace_writer.enabled()) {
+            const auto t1 = Clock::now();
+            const auto sa = executor.telemetry_snapshot();
+            std::uint32_t dec_n = 0, pf_n = 0;
+            for (const Slot& sl : slots) {
+                if (!sl.request) { continue; }
+                if (sl.request->decoding) { ++dec_n; } else { ++pf_n; }
+            }
+            char buf[512];
+            const int n = std::snprintf(
+                buf, sizeof(buf),
+                "{\"ev\":\"restore\",\"t_ns\":%lld,\"slot\":%u,\"kv_tok\":%zu,\"bytes\":%zu,"
+                "\"wall_ms\":%.2f,\"res_b\":%u,\"res_a\":%u,\"r0_cb\":%llu,\"r0_ca\":%llu,"
+                "\"kv_after\":%llu,\"dec_a\":%u,\"pf_a\":%u}\n",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - engine_start_ts).count()),
+                s, tokens.size(), *bytes, seconds(t0, t1) * 1e3,
+                sb.residency_mask, sa.residency_mask,
+                static_cast<unsigned long long>(sb.r0_cached_slots),
+                static_cast<unsigned long long>(sa.r0_cached_slots),
+                static_cast<unsigned long long>(sa.kv_tokens), dec_n, pf_n);
+            if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+                step_trace_writer.write(buf, static_cast<std::size_t>(n));
+            }
+        }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
         stats.state_h2d_bytes += *bytes;
@@ -1265,9 +1351,33 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         if (!victim) { return false; }
+        const auto spill_t0 = Clock::now();
         release(*victim);
         slots[*victim].idle_since = Clock::time_point{};
+        const auto spill_t1 = Clock::now();
         const auto after = instance.executor->telemetry_snapshot();
+        if (step_trace_writer.enabled()) {
+            std::uint32_t dec_n = 0, pf_n = 0;
+            for (const Slot& sl : slots) {
+                if (!sl.request) { continue; }
+                if (sl.request->decoding) { ++dec_n; } else { ++pf_n; }
+            }
+            char buf[512];
+            const int n = std::snprintf(
+                buf, sizeof(buf),
+                "{\"ev\":\"spill\",\"t_ns\":%lld,\"slot\":%u,\"kv_tok\":%zu,"
+                "\"wall_ms\":%.2f,\"res_b\":%u,\"res_a\":%u,\"r0_cb\":%llu,\"r0_ca\":%llu,"
+                "\"kv_after\":%llu,\"dec_a\":%u,\"pf_a\":%u}\n",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(spill_t1 - engine_start_ts).count()),
+                *victim, victim_tokens, seconds(spill_t0, spill_t1) * 1e3,
+                snap.residency_mask, after.residency_mask,
+                static_cast<unsigned long long>(snap.r0_cached_slots),
+                static_cast<unsigned long long>(after.r0_cached_slots),
+                static_cast<unsigned long long>(after.kv_tokens), dec_n, pf_n);
+            if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+                step_trace_writer.write(buf, static_cast<std::size_t>(n));
+            }
+        }
         publish_diagnostic(diagnostics, DiagnosticLevel::Info,
                            "idle_kv_spill: slot %u (%zu tok) -> L2 host cache (res %u -> %u, kv %llu)",
                            *victim, victim_tokens, snap.residency_mask, after.residency_mask,
@@ -1502,6 +1612,7 @@ struct SequenceCore<Instance>::Impl {
                 shorten(slot, departs);
                 reused       = departs;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
+                r.src_cache  = "hot";
             } else if (from_store > std::max(live, anchored)) {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
@@ -1514,6 +1625,7 @@ struct SequenceCore<Instance>::Impl {
                     slot.media = std::move(media);
                     reused       = from_store;
                     r.reuse_path = path;
+                    r.src_cache  = "l2";
                 }
             } else if (anchored > live) {
                 if (slot.fed != slot.anchor && !slot.disposable &&
@@ -1525,9 +1637,11 @@ struct SequenceCore<Instance>::Impl {
                 slot.media   = slot.anchor_media;
                 reused       = anchored;
                 r.reuse_path = slot.anchor_path;
+                r.src_cache  = "hot";
             } else if (live > 0) {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
+                r.src_cache  = "hot";
             }
         }
         if (reused == 0) {
@@ -1575,6 +1689,35 @@ struct SequenceCore<Instance>::Impl {
             r.kv_tok_start     = snap.kv_tokens;
             r.tg_hits_start    = snap.tg_hits;
             r.tg_ng_start      = snap.tg_non_graph;
+            r.r0_cached_start  = snap.r0_cached_slots;
+            r.exp_m_start      = snap.exp_misses;
+            r.exp_rb_start     = snap.exp_read_bytes;
+            r.exp_cpu_start    = snap.exp_cpu_experts;
+            r.exp_br_start     = snap.exp_bank_reuses;
+            if (r.pfx_hashes.empty() && (trace_writer.enabled() || step_trace_writer.enabled())) {
+                r.pfx_hashes = runtime::format_prefix_hashes(r.prompt_tokens);
+            }
+            if (step_trace_writer.enabled()) {
+                const std::size_t pt = r.prompt_tokens.size();
+                const std::size_t uc = pt > reused ? (pt - reused) : 0U;
+                char buf[768];
+                const int n = std::snprintf(
+                    buf, sizeof(buf),
+                    "{\"ev\":\"admit\",\"t_ns\":%lld,\"id\":%llu,\"slot\":%u,\"src\":\"%s\","
+                    "\"prompt\":%zu,\"cached\":%zu,\"uncached\":%zu,\"q_ms\":%.1f,"
+                    "\"kv_tok\":%llu,\"res\":%u,\"r0_c\":%llu,\"r0_t\":%llu,"
+                    "\"dec_a\":%u,\"pf_a\":%u,\"pfx\":%s}\n",
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(r.prefill_start - engine_start_ts).count()),
+                    static_cast<unsigned long long>(r.id), r.slot, r.src_cache,
+                    pt, std::size_t(reused), uc, seconds(r.submitted, r.admitted) * 1e3,
+                    static_cast<unsigned long long>(snap.kv_tokens), snap.residency_mask,
+                    static_cast<unsigned long long>(snap.r0_cached_slots),
+                    static_cast<unsigned long long>(snap.r0_total_slots),
+                    dec_n, pf_n, r.pfx_hashes.empty() ? "[]" : r.pfx_hashes.c_str());
+                if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+                    step_trace_writer.write(buf, static_cast<std::size_t>(n));
+                }
+            }
         }
         r.progress             = r.prefill_start;
         r.constrained          = r.output.grammar_state() != nullptr;
@@ -1625,8 +1768,41 @@ struct SequenceCore<Instance>::Impl {
             ms > 0.0F) {
             const double elapsed_ns = static_cast<double>(ms) * 1e6;
             last_prefill_step_ns    = elapsed_ns;
+            const std::uint64_t ev_req_id = prefill_ev_req ? prefill_ev_req->id : 0ULL;
             if (prefill_ev_req) { prefill_ev_req->prefill_gpu_ms += static_cast<double>(ms); }
             prefill_ev_req.reset();
+            if (step_trace_writer.enabled()) {
+                const auto now_t = Clock::now();
+                const auto sa    = instance.executor->telemetry_snapshot();
+                const auto& sb   = prefill_ev_snap_before;
+                char buf[768];
+                const int n = std::snprintf(
+                    buf, sizeof(buf),
+                    "{\"ev\":\"pf\",\"t_ns\":%lld,\"id\":%llu,\"slot\":%u,\"pos\":%u,"
+                    "\"n_tok\":%u,\"planned\":%u,\"paced\":%u,\"dec_a\":%u,\"pf_w\":%u,"
+                    "\"gpu_ms\":%.2f,\"wall_ms\":%.2f,\"pacer_ns\":%.0f,\"dec_b_ms\":%.1f,"
+                    "\"kv_tok\":%llu,\"res\":%u,\"r0_c\":%llu,\"r0_t\":%llu,"
+                    "\"exp_m\":%llu,\"exp_rb\":%llu,\"exp_br\":%llu,\"exp_cpu\":%llu,"
+                    "\"exp_la\":%llu,\"exp_le\":%llu,\"exp_svc_ms\":%.2f}\n",
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(now_t - engine_start_ts).count()),
+                    static_cast<unsigned long long>(ev_req_id), prefill_ev_slot, prefill_ev_pos,
+                    prefill_ev_tokens, prefill_ev_planned, prefill_ev_paced ? 1U : 0U,
+                    prefill_ev_dec_active, prefill_ev_pf_wait,
+                    static_cast<double>(ms), prefill_ev_wall_ms, prefill_ns_per_tok, prefill_ev_dec_burst_ms,
+                    static_cast<unsigned long long>(sa.kv_tokens), sa.residency_mask,
+                    static_cast<unsigned long long>(sa.r0_cached_slots),
+                    static_cast<unsigned long long>(sa.r0_total_slots),
+                    static_cast<unsigned long long>(sa.exp_misses - sb.exp_misses),
+                    static_cast<unsigned long long>(sa.exp_read_bytes - sb.exp_read_bytes),
+                    static_cast<unsigned long long>(sa.exp_bank_reuses - sb.exp_bank_reuses),
+                    static_cast<unsigned long long>(sa.exp_cpu_experts - sb.exp_cpu_experts),
+                    static_cast<unsigned long long>(sa.exp_lent_admissions - sb.exp_lent_admissions),
+                    static_cast<unsigned long long>(sa.exp_lent_evictions - sb.exp_lent_evictions),
+                    (sa.exp_service_seconds - sb.exp_service_seconds) * 1e3);
+                if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+                    step_trace_writer.write(buf, static_cast<std::size_t>(n));
+                }
+            }
             if (prefill_ev_tokens >= 128U) {
                 const double sample =
                     std::clamp(elapsed_ns / static_cast<double>(prefill_ev_tokens), 50000.0,
@@ -1996,7 +2172,7 @@ struct SequenceCore<Instance>::Impl {
     }
 
     void write_trace_line(Request& r, const GenerationResult& res, Clock::time_point now) noexcept {
-        if (!trace_fp) { return; }
+        if (!trace_writer.enabled()) { return; }
         try {
             poll_prefill_timing();
             const auto snap = instance.executor->telemetry_snapshot();
@@ -2044,7 +2220,11 @@ struct SequenceCore<Instance>::Impl {
             char ts_buf[32];
             std::strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
             const std::uint32_t min_ch = r.min_chunk_tok == UINT32_MAX ? 0U : r.min_chunk_tok;
-            char line[1024];
+            const auto to_ns = [&](Clock::time_point tp) -> long long {
+                return tp == Clock::time_point{} ? 0LL
+                    : static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(tp - engine_start_ts).count());
+            };
+            char line[2048];
             const int len = std::snprintf(
                 line, sizeof(line),
                 "{\"ts\":\"%s\",\"id\":%llu,\"reason\":\"%s\",\"prompt\":%zu,\"cached\":%zu,\"uncached\":%zu,"
@@ -2055,7 +2235,12 @@ struct SequenceCore<Instance>::Impl {
                 "\"gap_p50\":%.1f,\"gap_p95\":%.1f,\"gap_p99\":%.1f,\"gap_max\":%.1f,"
                 "\"dec_start\":%u,\"pf_start\":%u,\"peak_conc\":%u,"
                 "\"kv_start\":%llu,\"kv_end\":%llu,\"kv_cap\":%llu,"
-                "\"res_start\":%u,\"res_end\":%u,\"tg_hits\":%llu,\"tg_ng\":%llu}\n",
+                "\"res_start\":%u,\"res_end\":%u,\"tg_hits\":%llu,\"tg_ng\":%llu,"
+                "\"arr_ns\":%lld,\"adm_ns\":%lld,\"ft_ns\":%lld,\"done_ns\":%lld,"
+                "\"slot\":%u,\"src\":\"%s\",\"media\":%u,\"media_ms\":%.1f,"
+                "\"r0_c0\":%llu,\"r0_c1\":%llu,\"r0_t\":%llu,"
+                "\"exp_m\":%llu,\"exp_rb\":%llu,\"exp_cpu\":%llu,\"exp_br\":%llu,"
+                "\"ng_acc\":%llu,\"ng_tot\":%llu,\"ng_rnd\":%llu,\"fb_steps\":%llu,\"pfx\":%s}\n",
                 ts_buf, static_cast<unsigned long long>(r.id), reason_str, prompt_tok, cached_tok, uncached,
                 out_tok, res.tool_calls.size(), queue_ms, r.restore_ms, prefill_wall_ms,
                 r.prefill_gpu_ms, decode_wall_ms, ttft_ms, total_ms,
@@ -2067,21 +2252,23 @@ struct SequenceCore<Instance>::Impl {
                 static_cast<unsigned long long>(snap.kv_capacity),
                 r.res_start, snap.residency_mask,
                 static_cast<unsigned long long>(snap.tg_hits - r.tg_hits_start),
-                static_cast<unsigned long long>(snap.tg_non_graph - r.tg_ng_start));
+                static_cast<unsigned long long>(snap.tg_non_graph - r.tg_ng_start),
+                to_ns(r.submitted), to_ns(r.admitted), to_ns(r.first_token), to_ns(now),
+                r.slot, r.src_cache, r.media.empty() ? 0U : 1U, r.vision_seconds * 1e3,
+                static_cast<unsigned long long>(r.r0_cached_start),
+                static_cast<unsigned long long>(snap.r0_cached_slots),
+                static_cast<unsigned long long>(snap.r0_total_slots),
+                static_cast<unsigned long long>(snap.exp_misses - r.exp_m_start),
+                static_cast<unsigned long long>(snap.exp_read_bytes - r.exp_rb_start),
+                static_cast<unsigned long long>(snap.exp_cpu_experts - r.exp_cpu_start),
+                static_cast<unsigned long long>(snap.exp_bank_reuses - r.exp_br_start),
+                static_cast<unsigned long long>(res.speculative.ngram_accepted_tokens),
+                static_cast<unsigned long long>(res.speculative.ngram_drafted_tokens),
+                static_cast<unsigned long long>(res.speculative.ngram_rounds),
+                static_cast<unsigned long long>(res.speculative.fallback_steps),
+                r.pfx_hashes.empty() ? "[]" : r.pfx_hashes.c_str());
             if (len > 0 && static_cast<std::size_t>(len) < sizeof(line)) {
-                std::fwrite(line, 1, static_cast<std::size_t>(len), trace_fp);
-                std::fflush(trace_fp);
-                trace_bytes += static_cast<std::uint64_t>(len);
-                if (trace_bytes >= kTraceRotateBytes) {
-                    std::fclose(trace_fp);
-                    for (int i = 3; i >= 1; --i) {
-                        std::rename((trace_path + "." + std::to_string(i)).c_str(),
-                                    (trace_path + "." + std::to_string(i + 1)).c_str());
-                    }
-                    std::rename(trace_path.c_str(), (trace_path + ".1").c_str());
-                    trace_fp    = std::fopen(trace_path.c_str(), "ab");
-                    trace_bytes = 0;
-                }
+                trace_writer.write(line, static_cast<std::size_t>(len));
             }
         } catch (...) {}
     }
@@ -2212,11 +2399,12 @@ struct SequenceCore<Instance>::Impl {
             stats.paced_prefill_steps += 1;
             stats.paced_prefill_deferred_tokens += (*planned - n);
         }
-        feed_prompt(request, n);
+        feed_prompt(request, n, *planned, n < *planned);
     }
 
     // Runs the request's next `n` prompt tokens alone, then ends the step.
-    void feed_prompt(const std::shared_ptr<Request>& request, std::uint32_t n) {
+    void feed_prompt(const std::shared_ptr<Request>& request, std::uint32_t n,
+                     std::uint32_t planned_tok = 0, bool was_paced = false) {
         Request& r          = *request;
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
@@ -2243,6 +2431,22 @@ struct SequenceCore<Instance>::Impl {
             poll_prefill_timing();
             const bool time_this = !prefill_ev_pending && prefill_ev_start && prefill_ev_end;
             if (time_this) {
+                prefill_ev_start_ts = Clock::now();
+                if (step_trace_writer.enabled()) {
+                    prefill_ev_snap_before  = executor.telemetry_snapshot();
+                    prefill_ev_slot         = r.slot;
+                    prefill_ev_pos          = r.prefilled;
+                    prefill_ev_planned      = planned_tok > 0 ? planned_tok : n;
+                    prefill_ev_paced        = was_paced;
+                    prefill_ev_dec_burst_ms = decode_burst_ns * 1e-6;
+                    std::uint32_t dn = 0, pw = 0;
+                    for (const Slot& sl : slots) {
+                        if (!sl.request) { continue; }
+                        if (sl.request->decoding) { ++dn; } else { ++pw; }
+                    }
+                    prefill_ev_dec_active = dn;
+                    prefill_ev_pf_wait    = pw;
+                }
                 CUDA_CHECK(cudaEventRecord(prefill_ev_start, executor.head_stream()));
                 prefill_ev_tokens  = n;
                 prefill_ev_req     = request;
@@ -2252,6 +2456,7 @@ struct SequenceCore<Instance>::Impl {
                              prefill_state_at(r));
             if (time_this) {
                 CUDA_CHECK(cudaEventRecord(prefill_ev_end, executor.head_stream()));
+                prefill_ev_wall_ms = seconds(prefill_ev_start_ts, Clock::now()) * 1e3;
             }
             NINFER_CUDA_STAGE("prefill");
         } else {
@@ -3061,6 +3266,19 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         const auto start = Clock::now();
+        const auto dec_snap_before = step_trace_writer.enabled()
+            ? instance.executor->telemetry_snapshot()
+            : typename Instance::Executor::TelemetrySnapshot{};
+        struct DecPre { std::shared_ptr<Request> req; std::size_t gen_before; std::uint32_t pos_before; };
+        std::vector<DecPre> dec_pre;
+        if (step_trace_writer.enabled()) {
+            dec_pre.reserve(alone.size() + batch.size() + speculative.size() + drafting.size());
+            for (const auto* g : {&alone, &batch, &speculative, &drafting}) {
+                for (const auto& rq : *g) {
+                    dec_pre.push_back({rq, rq->generated.size(), rq->position});
+                }
+            }
+        }
         // With --adaptive-mtp the drafter proposes the width the controller expects to commit the
         // most tokens a unit of round time, 1..steps.
         std::uint32_t window = steps;
@@ -3166,6 +3384,49 @@ struct SequenceCore<Instance>::Impl {
                     }
                     s.request->last_tok_ts = tok_now;
                 }
+            }
+        }
+        if (step_trace_writer.enabled() && !dec_pre.empty()) {
+            const auto sa = instance.executor->telemetry_snapshot();
+            const auto& sb = dec_snap_before;
+            std::uint32_t tot_rows = static_cast<std::uint32_t>(alone.size() + batch.size());
+            for (const auto& pr : proposals) { tot_rows += static_cast<std::uint32_t>(pr.size()) + 1U; }
+            std::uint32_t tok_out = 0;
+            std::string sl_json;
+            sl_json.reserve(128);
+            sl_json.push_back('[');
+            for (std::size_t i = 0; i < dec_pre.size(); ++i) {
+                const auto& dp = dec_pre[i];
+                const std::uint32_t delta = dp.req->generated.size() > dp.gen_before
+                    ? static_cast<std::uint32_t>(dp.req->generated.size() - dp.gen_before) : 0U;
+                tok_out += delta;
+                char sb_item[64];
+                const int k = std::snprintf(sb_item, sizeof(sb_item), "%s[%llu,%u,%u]",
+                    i == 0 ? "" : ",", static_cast<unsigned long long>(dp.req->id), dp.pos_before, delta);
+                if (k > 0) { sl_json.append(sb_item, static_cast<std::size_t>(k)); }
+            }
+            sl_json.push_back(']');
+            char buf[768];
+            const int n = std::snprintf(
+                buf, sizeof(buf),
+                "{\"ev\":\"dec\",\"t_ns\":%lld,\"b\":%zu,\"rows\":%u,\"out\":%u,"
+                "\"wall_ms\":%.2f,\"post_pf\":%u,\"kv_tok\":%llu,\"res\":%u,"
+                "\"r0_c\":%llu,\"r0_t\":%llu,\"tg_h\":%llu,\"tg_ng\":%llu,"
+                "\"exp_m\":%llu,\"exp_rb\":%llu,\"exp_cpu\":%llu,\"exp_svc_ms\":%.2f,\"sl\":%s}\n",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - engine_start_ts).count()),
+                dec_pre.size(), tot_rows, tok_out, step_seconds * 1e3, decode_run == 1 ? 1U : 0U,
+                static_cast<unsigned long long>(sa.kv_tokens), sa.residency_mask,
+                static_cast<unsigned long long>(sa.r0_cached_slots),
+                static_cast<unsigned long long>(sa.r0_total_slots),
+                static_cast<unsigned long long>(sa.tg_hits - sb.tg_hits),
+                static_cast<unsigned long long>(sa.tg_non_graph - sb.tg_non_graph),
+                static_cast<unsigned long long>(sa.exp_misses - sb.exp_misses),
+                static_cast<unsigned long long>(sa.exp_read_bytes - sb.exp_read_bytes),
+                static_cast<unsigned long long>(sa.exp_cpu_experts - sb.exp_cpu_experts),
+                (sa.exp_service_seconds - sb.exp_service_seconds) * 1e3,
+                sl_json.c_str());
+            if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+                step_trace_writer.write(buf, static_cast<std::size_t>(n));
             }
         }
         std::lock_guard lock(stats_mutex);
@@ -3976,6 +4237,22 @@ std::vector<typename SequenceCore<Instance>::Submission> SequenceCore<Instance>:
         impl_->outstanding += requests.size();
         for (const auto& request : requests) {
             request->id = impl_->next_id++;
+            if (impl_->step_trace_writer.enabled() || impl_->trace_writer.enabled()) {
+                request->pfx_hashes = runtime::format_prefix_hashes(request->prompt_tokens);
+            }
+            if (impl_->step_trace_writer.enabled()) {
+                char buf[512];
+                const int n = std::snprintf(
+                    buf, sizeof(buf),
+                    "{\"ev\":\"arrive\",\"t_ns\":%lld,\"id\":%llu,\"prompt\":%zu,\"q_len\":%zu,\"pfx\":%s}\n",
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(request->submitted - impl_->engine_start_ts).count()),
+                    static_cast<unsigned long long>(request->id),
+                    request->prompt_tokens.size(), impl_->pending.size() + 1U,
+                    request->pfx_hashes.empty() ? "[]" : request->pfx_hashes.c_str());
+                if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+                    impl_->step_trace_writer.write(buf, static_cast<std::size_t>(n));
+                }
+            }
             impl_->pending.push_back(request);
         }
     }

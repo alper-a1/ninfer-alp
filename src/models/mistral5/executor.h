@@ -142,8 +142,22 @@ public:
         std::uint64_t kv_capacity    = 0;
         std::uint64_t tg_hits        = 0;
         std::uint64_t tg_captures    = 0;
-        std::uint64_t tg_non_graph   = 0;
-        std::uint64_t tg_row_splits  = 0;
+        std::uint64_t tg_non_graph        = 0;
+        std::uint64_t tg_row_splits       = 0;
+        std::uint64_t r0_cached_slots     = 0;
+        std::uint64_t r0_total_slots      = 0;
+        std::uint64_t r1_cached_slots     = 0;
+        std::uint64_t r1_total_slots      = 0;
+        std::uint64_t exp_hits            = 0;
+        std::uint64_t exp_misses          = 0;
+        std::uint64_t exp_cpu_experts     = 0;
+        std::uint64_t exp_bank_reuses     = 0;
+        std::uint64_t exp_lent_admissions = 0;
+        std::uint64_t exp_lent_evictions  = 0;
+        std::uint64_t exp_read_bytes      = 0;
+        std::uint64_t exp_copied_bytes    = 0;
+        std::uint64_t exp_promoted_bytes  = 0;
+        double exp_service_seconds        = 0.0;
     };
     [[nodiscard]] TelemetrySnapshot telemetry_snapshot() const;
 

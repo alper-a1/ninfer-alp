@@ -319,6 +319,7 @@ public:
     // Null ranks own no experts. Join every worker before propagating any load error.
     static void preload_ranks(std::span<ExpertDelivery* const> ranks);
     [[nodiscard]] bool fully_resident() const noexcept;
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> cache_slots() const noexcept;
     // Every route the narrow calls took through each layer's experts since prime().
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads"; else empty.
