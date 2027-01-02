@@ -2476,7 +2476,7 @@ struct Core {
                 }
                 float* my_res = results + std::size_t(row) * kernels::attention_parts<G>;
                 kernels::attend<G>(rows, layer_cache(*part.sequence, l.state), at + i, limit,
-                                   std::max(1, index_rows / 4), my_res, m, as);
+                                   m, my_res, m, as);
                 CUDA_CHECK(cudaEventRecord(attn_join_ev[i], as));
             }
             for (std::size_t i = 0; i < parts.size(); ++i) {

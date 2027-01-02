@@ -2387,7 +2387,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             ? maximum_prompt_tokens
             : maximum_prompt_tokens + 1U;
     double preliminary_tokenize_seconds = 0.0;
-    if (maximum_prompt_tokens != std::numeric_limits<std::size_t>::max()) {
+    if (!parts.empty() && maximum_prompt_tokens != std::numeric_limits<std::size_t>::max()) {
         const auto preliminary_started = Clock::now();
         const std::size_t preliminary_tokens =
             tokenizer_

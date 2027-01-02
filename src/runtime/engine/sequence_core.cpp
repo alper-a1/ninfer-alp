@@ -1,6 +1,7 @@
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
+#include "runtime/engine/alpsim_policy.h"
 #include "runtime/engine/prefill_policy.h"
 #include "runtime/engine/trace_writer.h"
 
@@ -93,6 +94,47 @@ std::uint64_t image_key(const models::qwen3_5::VisionItem& item) {
     return key;
 }
 
+struct PrefixCheckpoints {
+    static constexpr std::array<std::uint32_t, 6> kCheckpoints{
+        256U, 1024U, 4096U, 16384U, 65536U, 262144U};
+    std::array<std::uint64_t, 6> hashes{};
+    std::uint8_t count = 0;
+};
+
+[[nodiscard]] PrefixCheckpoints compute_prefix_checkpoints(std::span<const TokenId> tokens) noexcept {
+    PrefixCheckpoints out;
+    if (tokens.empty()) { return out; }
+    std::uint64_t h   = 14695981039346656037ULL;
+    std::size_t idx   = 0;
+    const std::size_t n = tokens.size();
+    for (std::size_t ci = 0; ci < PrefixCheckpoints::kCheckpoints.size(); ++ci) {
+        const std::size_t cp     = PrefixCheckpoints::kCheckpoints[ci];
+        const std::size_t target = cp < n ? cp : n;
+        for (; idx < target; ++idx) {
+            const auto t = static_cast<std::uint32_t>(tokens[idx]);
+            h ^= (t & 0xFFU);
+            h *= 1099511628211ULL;
+            h ^= ((t >> 8) & 0xFFU);
+            h *= 1099511628211ULL;
+            h ^= ((t >> 16) & 0xFFU);
+            h *= 1099511628211ULL;
+            h ^= ((t >> 24) & 0xFFU);
+            h *= 1099511628211ULL;
+        }
+        out.hashes[out.count++] = h;
+        if (cp >= n) { break; }
+    }
+    return out;
+}
+
+[[nodiscard]] std::uint32_t common_prefix_tokens(const PrefixCheckpoints& a,
+                                                 const PrefixCheckpoints& b) noexcept {
+    const std::uint8_t limit = std::min(a.count, b.count);
+    std::uint8_t matched     = 0;
+    while (matched < limit && a.hashes[matched] == b.hashes[matched]) { ++matched; }
+    return matched > 0 ? PrefixCheckpoints::kCheckpoints[matched - 1U] : 0U;
+}
+
 bool request_error(const std::exception_ptr& error) {
     try {
         std::rethrow_exception(error);
@@ -138,6 +180,7 @@ struct SequenceCore<Instance>::Request {
     std::uint64_t exp_br_start     = 0;
     const char* src_cache          = "cold";
     std::string pfx_hashes;
+    PrefixCheckpoints pfx_cp;
     Clock::time_point last_tok_ts{};
     std::vector<float> tok_gaps_ms;
     ResolvedRequestOptions options;
@@ -369,12 +412,19 @@ struct SequenceCore<Instance>::Impl {
     std::uint32_t prefill_ev_tokens       = 0;
     cudaEvent_t prefill_ev_start          = nullptr;
     cudaEvent_t prefill_ev_end            = nullptr;
-    // Wall-clock decode-vs-prefill duty-cycle tracker (Stage B3): active when
-    // prefill_stall_budget_ms > 0 and both decode & prefill are running.
-    double decode_duty_share              = 0.35;
-    double idle_spill_seconds             = 5.0;
+    // Wall-clock decode-vs-prefill duty-cycle tracker (Stage B3) and alpsim_policy.h preset
+    // (Preset #2 Balanced by default; set NINFER_POLICY_LEGACY=1 for exact 9b72069d0 baseline).
+    bool policy_legacy                    = false;
+    policy::PolicyConfig policy_cfg       = policy::balanced_config();
+    double decode_duty_share              = 0.30;
+    double idle_spill_seconds             = 8.0;
     double decode_round_ns                = 20000000.0;
     double decode_burst_ns                = 0.0;
+    double last_decode_burst_ms           = 0.0;
+    double mtp_global_accept_ewma         = 0.70;
+    mutable bool step_snap_valid          = false;
+    std::uint32_t step_dec_active         = 0;
+    mutable typename Instance::Executor::TelemetrySnapshot step_snap_cache{};
     std::shared_ptr<Request> prefill_ev_req;
     std::uint32_t prefill_ev_slot        = 0;
     std::uint32_t prefill_ev_pos         = 0;
@@ -545,19 +595,50 @@ struct SequenceCore<Instance>::Impl {
                                                                sizeof(std::int32_t));
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
-        prefill_stall_budget_ms = options.prefill_stall_budget_ms;
+        if (const char* env_legacy = std::getenv("NINFER_POLICY_LEGACY")) {
+            policy_legacy = (env_legacy[0] == '1' || env_legacy[0] == 't' ||
+                             env_legacy[0] == 'T' || env_legacy[0] == 'y' ||
+                             env_legacy[0] == 'Y');
+        }
+        prefill_stall_budget_ms              = options.prefill_stall_budget_ms;
+        policy_cfg                           = policy_legacy ? policy::legacy_config()
+                                                             : policy::balanced_config();
+        policy_cfg.prefill_chunk             = i.executor->options().prefill_chunk;
+        policy_cfg.decode_rounds_per_prefill = decode_rounds_per_prefill;
+        if (policy_legacy) {
+            policy_cfg.prefill_stall_budget_ms = static_cast<double>(prefill_stall_budget_ms);
+            decode_duty_share                  = 0.35;
+            idle_spill_seconds                 = 5.0;
+        } else {
+            if (prefill_stall_budget_ms > 0) {
+                policy_cfg.prefill_stall_budget_ms = static_cast<double>(prefill_stall_budget_ms);
+            }
+            decode_duty_share  = policy_cfg.decode_duty_share;
+            idle_spill_seconds = policy_cfg.idle_kv_spill_s;
+        }
         if (const char* env_spill = std::getenv("NINFER_IDLE_KV_SPILL_S")) {
             char* end = nullptr;
             const double v = std::strtod(env_spill, &end);
-            if (end != env_spill && v >= 0.0 && v <= 3600.0) { idle_spill_seconds = v; }
+            if (end != env_spill && v >= 0.0 && v <= 3600.0) {
+                idle_spill_seconds         = v;
+                policy_cfg.idle_kv_spill_s = v;
+            }
         }
         if (const char* env_share = std::getenv("NINFER_DECODE_DUTY_SHARE")) {
             char* end = nullptr;
             const double parsed = std::strtod(env_share, &end);
             if (end != env_share && parsed >= 0.20 && parsed <= 0.85) {
-                decode_duty_share = parsed;
+                decode_duty_share            = parsed;
+                policy_cfg.decode_duty_share = parsed;
             }
         }
+        publish_diagnostic(
+            diagnostics, DiagnosticLevel::Info,
+            "scheduler policy: %s (stall_budget_ms=%.0f, duty_share=%.2f, idle_spill_s=%.1f, "
+            "min_chunk=%u, max_chunk=%u)",
+            policy_legacy ? "legacy" : "balanced", policy_cfg.prefill_stall_budget_ms,
+            decode_duty_share, idle_spill_seconds, policy_cfg.min_paced_chunk,
+            policy_cfg.max_paced_chunk);
         CUDA_CHECK(cudaEventCreate(&prefill_ev_start));
         CUDA_CHECK(cudaEventCreate(&prefill_ev_end));
         if (const char* env_trace = std::getenv("NINFER_TRACE_JSONL")) {
@@ -1245,7 +1326,7 @@ struct SequenceCore<Instance>::Impl {
     // Loads the stored image of `tokens` and `media` into sequence `s`; false when the store no
     // longer holds it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                        const std::vector<MediaMark>& media) {
+                        const std::vector<MediaMark>& media, double* elapsed_ms = nullptr) {
         auto& executor   = *instance.executor;
         const auto t0 = Clock::now();
         const auto sb = step_trace_writer.enabled() ? executor.telemetry_snapshot()
@@ -1255,8 +1336,10 @@ struct SequenceCore<Instance>::Impl {
             [&](const typename Instance::Image& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }
+        const auto t1 = Clock::now();
+        const double restore_wall_ms = seconds(t0, t1) * 1e3;
+        if (elapsed_ms != nullptr) { *elapsed_ms += restore_wall_ms; }
         if (step_trace_writer.enabled()) {
-            const auto t1 = Clock::now();
             const auto sa = executor.telemetry_snapshot();
             std::uint32_t dec_n = 0, pf_n = 0;
             for (const Slot& sl : slots) {
@@ -1270,7 +1353,7 @@ struct SequenceCore<Instance>::Impl {
                 "\"wall_ms\":%.2f,\"res_b\":%u,\"res_a\":%u,\"r0_cb\":%llu,\"r0_ca\":%llu,"
                 "\"kv_after\":%llu,\"dec_a\":%u,\"pf_a\":%u}\n",
                 static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - engine_start_ts).count()),
-                s, tokens.size(), *bytes, seconds(t0, t1) * 1e3,
+                s, tokens.size(), *bytes, restore_wall_ms,
                 sb.residency_mask, sa.residency_mask,
                 static_cast<unsigned long long>(sb.r0_cached_slots),
                 static_cast<unsigned long long>(sa.r0_cached_slots),
@@ -1509,52 +1592,106 @@ struct SequenceCore<Instance>::Impl {
             {
                 std::lock_guard lock(queue_mutex);
                 if (pending.empty()) { return moved; }
-                const auto now        = Clock::now();
-                std::size_t chosen    = 0;
-                const Request& head   = *pending.front();
-                auto head_slot        = best_idle_slot(head);
-                if (!head_slot) { return moved; }
-                const bool head_expired = now > head.deadline;
-                const bool head_fits    = head_expired || context_fits(head, *head_slot);
-                bool took_fast_lane     = false;
+                const auto now = Clock::now();
+                std::uint32_t active_slots = 0;
+                for (const Slot& sl : slots) {
+                    if (sl.request) { ++active_slots; }
+                }
+                if (active_slots >= slots.size()) { return moved; }
 
-                // Estimate uncached prompt tokens (accounting for both on-slot prefix reuse and
+                // Estimate cached prompt tokens (accounting for both on-slot prefix reuse and
                 // host-cached prefix images) so 99%-cached long agentic turns qualify for fast-lane.
-                const auto uncached_tokens = [&](const Request& req, std::uint32_t s) -> std::size_t {
-                    std::size_t reused_n = reuse(slots[s], req);
+                const auto reused_tokens = [&](const Request& req, std::uint32_t s) -> std::uint32_t {
+                    std::uint32_t reused_n = reuse(slots[s], req);
                     if (reuse_prefixes && req.reusable) {
-                        reused_n = std::max<std::size_t>(reused_n, find_stored(req).second);
+                        reused_n = std::max(reused_n, find_stored(req).second);
                     }
-                    return req.prompt_tokens.size() > reused_n ? (req.prompt_tokens.size() - reused_n)
-                                                               : 0U;
+                    return reused_n;
                 };
-                const std::size_t head_uncached = uncached_tokens(head, *head_slot);
 
-                // Fast-lane admission & backfill for short or heavily-cached turns
-                // (<= 2K uncached prompt tokens): jump ahead of a larger cold queued request
-                // (bounded to prevent starvation), or backfill past a head blocked on shared KV room.
-                if (!head_expired && pending.size() > 1 &&
-                    (!head_fits || (head_uncached > kFastLaneMaxPromptTokens &&
-                                    fast_lane_skips < kMaxFastLaneSkips))) {
-                    for (std::size_t idx = 1; idx < pending.size(); ++idx) {
-                        const Request& cand = *pending[idx];
-                        auto slot           = best_idle_slot(cand);
-                        if (!slot) { continue; }
-                        if (uncached_tokens(cand, *slot) > kFastLaneMaxPromptTokens) { continue; }
-                        if (context_fits(cand, *slot)) {
-                            chosen         = idx;
-                            best           = slot;
-                            took_fast_lane = true;
-                            break;
+                std::size_t chosen = 0;
+                if (policy_legacy) {
+                    const Request& head   = *pending.front();
+                    auto head_slot        = best_idle_slot(head);
+                    if (!head_slot) { return moved; }
+                    const bool head_expired = now > head.deadline;
+                    const bool head_fits    = head_expired || context_fits(head, *head_slot);
+                    bool took_fast_lane     = false;
+                    const auto uncached_tokens = [&](const Request& req, std::uint32_t s) -> std::size_t {
+                        const std::size_t reused_n = reused_tokens(req, s);
+                        return req.prompt_tokens.size() > reused_n
+                                   ? (req.prompt_tokens.size() - reused_n)
+                                   : 0U;
+                    };
+                    const std::size_t head_uncached = uncached_tokens(head, *head_slot);
+
+                    // Fast-lane admission & backfill for short or heavily-cached turns
+                    // (<= 2K uncached prompt tokens): jump ahead of a larger cold queued request
+                    // (bounded to prevent starvation), or backfill past a head blocked on shared KV room.
+                    if (!head_expired && pending.size() > 1 &&
+                        (!head_fits || (head_uncached > kFastLaneMaxPromptTokens &&
+                                        fast_lane_skips < kMaxFastLaneSkips))) {
+                        for (std::size_t idx = 1; idx < pending.size(); ++idx) {
+                            const Request& cand = *pending[idx];
+                            auto slot           = best_idle_slot(cand);
+                            if (!slot) { continue; }
+                            if (uncached_tokens(cand, *slot) > kFastLaneMaxPromptTokens) { continue; }
+                            if (context_fits(cand, *slot)) {
+                                chosen         = idx;
+                                best           = slot;
+                                took_fast_lane = true;
+                                break;
+                            }
                         }
                     }
-                }
-                if (!took_fast_lane) {
-                    if (!head_fits) { return moved; }
-                    best            = head_slot;
-                    fast_lane_skips = 0;
-                } else if (head_fits) {
-                    ++fast_lane_skips;
+                    if (!took_fast_lane) {
+                        if (!head_fits) { return moved; }
+                        best            = head_slot;
+                        fast_lane_skips = 0;
+                    } else if (head_fits) {
+                        ++fast_lane_skips;
+                    }
+                } else {
+                    // Preset #2 Balanced: policy::should_admit() (ThreeLaneLpm + starvation guard).
+                    std::vector<policy::AdmissionCandidate> cands;
+                    std::vector<std::optional<std::uint32_t>> cand_slots;
+                    cands.reserve(pending.size());
+                    cand_slots.reserve(pending.size());
+                    for (std::size_t i = 0; i < pending.size(); ++i) {
+                        const Request& req = *pending[i];
+                        auto sl            = best_idle_slot(req);
+                        cand_slots.push_back(sl);
+                        policy::AdmissionCandidate c;
+                        c.id            = req.id;
+                        c.prefix_hash   = req.pfx_cp.count > 0 ? req.pfx_cp.hashes[0] : 0ULL;
+                        c.prompt_tokens = static_cast<std::uint32_t>(req.prompt_tokens.size());
+                        c.cached_tokens = sl ? std::min(reused_tokens(req, *sl), c.prompt_tokens)
+                                             : 0U;
+                        std::uint32_t max_shared = 0;
+                        for (std::size_t j = 0; j < pending.size(); ++j) {
+                            if (j != i) {
+                                max_shared = std::max(
+                                    max_shared, common_prefix_tokens(req.pfx_cp, pending[j]->pfx_cp));
+                            }
+                        }
+                        c.shared_prefix_tokens = max_shared;
+                        c.queue_age_s          = std::max(0.0, seconds(req.submitted, now));
+                        c.expired              = now > req.deadline;
+                        c.fits_context = sl.has_value() && (c.expired || context_fits(req, *sl));
+                        cands.push_back(c);
+                    }
+                    policy::AdmissionState st;
+                    st.active_slots        = active_slots;
+                    st.max_slots           = static_cast<std::uint32_t>(slots.size());
+                    st.fast_lane_skips     = fast_lane_skips;
+                    st.max_fast_lane_skips = kMaxFastLaneSkips;
+                    const auto dec         = policy::should_admit(policy_cfg, cands, st);
+                    fast_lane_skips        = dec.next_fast_lane_skips;
+                    if (!dec.admit || dec.index >= pending.size() || !cand_slots[dec.index]) {
+                        return moved;
+                    }
+                    chosen = dec.index;
+                    best   = cand_slots[dec.index];
                 }
                 request = std::move(pending[chosen]);
                 pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(chosen));
@@ -1619,7 +1756,7 @@ struct SequenceCore<Instance>::Impl {
                 const PrefixReusePath path   = store.images()[image].path;
                 retire(s);
                 // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens, media)) {
+                if (restore_stored(s, tokens, media, &r.restore_ms)) {
                     forget(slot);
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
@@ -1668,10 +1805,10 @@ struct SequenceCore<Instance>::Impl {
             r.speculative.backend      = backend;
             r.speculative.draft_window = drafts;
             r.speculative.accepted_per_position.assign(drafts, 0);
+            r.mtp_signal.reset();
             if (mtp_controller) {
                 r.speculative.adaptive = true;
                 r.speculative.rounds_per_window.assign(drafts, 0);
-                r.mtp_signal.reset();
             }
         }
         r.prefill_start        = Clock::now();
@@ -1815,34 +1952,105 @@ struct SequenceCore<Instance>::Impl {
         prefill_ev_pending = false;
     }
 
+    [[nodiscard]] const typename Instance::Executor::TelemetrySnapshot&
+    cached_step_snap() const {
+        if (!step_snap_valid) {
+            step_snap_cache = instance.executor->telemetry_snapshot();
+            step_snap_valid = true;
+        }
+        return step_snap_cache;
+    }
+
+    [[nodiscard]] static double compute_f_evict(
+        const typename Instance::Executor::TelemetrySnapshot& snap) noexcept {
+        if (snap.r0_total_slots == 0ULL || snap.r0_cached_slots >= snap.r0_total_slots) {
+            return 0.0;
+        }
+        return std::clamp(1.0 - static_cast<double>(snap.r0_cached_slots) /
+                                    static_cast<double>(snap.r0_total_slots),
+                          0.0, 1.0);
+    }
+
     // Active-decoder paced step size: when decoding == false or stall budget == 0, returns planned
-    // untouched (zero regression on isolated cold prefill). When decoding == true, caps to the
-    // largest 128-aligned step in [256, min(2048, prefill_chunk)] predicted to fit the stall budget.
+    // untouched (zero regression on isolated cold prefill). When decoding == true, Balanced mode
+    // uses the V3 calibrated R4 eviction-adaptive model from alpsim_policy.h; Legacy mode reproduces
+    // the exact 9b72069d0 linear pacer.
     [[nodiscard]] std::uint32_t paced_prefill_tokens(const Request& r, std::uint32_t planned,
-                                                     bool decoding) const noexcept {
-        if (!decoding || prefill_stall_budget_ms == 0 || !plain_prompt(r)) { return planned; }
-        const std::uint32_t max_cap =
-            std::min<std::uint32_t>(2048U, instance.executor->options().prefill_chunk);
-        const std::uint32_t min_cap = std::min<std::uint32_t>(1024U, max_cap);
-        const double budget_ns      = static_cast<double>(prefill_stall_budget_ms) * 1e6;
-        const double raw            = std::floor(budget_ns / prefill_ns_per_tok);
-        std::uint32_t cap = static_cast<std::uint32_t>(
-            std::clamp(raw, static_cast<double>(min_cap), static_cast<double>(max_cap)));
-        cap = std::max<std::uint32_t>(min_cap, (cap / 128U) * 128U);
-        return std::min(planned, cap);
+                                                     bool decoding) const {
+        if (!decoding || !plain_prompt(r)) { return planned; }
+        if (policy_legacy) {
+            if (prefill_stall_budget_ms == 0) { return planned; }
+            const std::uint32_t max_cap =
+                std::min<std::uint32_t>(2048U, instance.executor->options().prefill_chunk);
+            const std::uint32_t min_cap = std::min<std::uint32_t>(1024U, max_cap);
+            const double budget_ns      = static_cast<double>(prefill_stall_budget_ms) * 1e6;
+            const double raw            = std::floor(budget_ns / prefill_ns_per_tok);
+            std::uint32_t cap           = static_cast<std::uint32_t>(
+                std::clamp(raw, static_cast<double>(min_cap), static_cast<double>(max_cap)));
+            cap = std::max<std::uint32_t>(min_cap, (cap / 128U) * 128U);
+            return std::min(planned, cap);
+        }
+        if (policy_cfg.prefill_stall_budget_ms <= 0.0) { return planned; }
+        const auto& snap = cached_step_snap();
+        policy::PacingInputs in;
+        in.res2 = (snap.residency_mask & 1U) == 0U ||
+                  (snap.r0_total_slots > 0ULL && snap.r0_cached_slots < snap.r0_total_slots);
+        in.f_evict           = compute_f_evict(snap);
+        in.dec_active        = step_dec_active;
+        in.kv_tok            = snap.kv_tokens;
+        in.r0_c              = snap.r0_cached_slots;
+        in.r0_t              = snap.r0_total_slots;
+        in.pos               = r.prefilled;
+        in.use_full_r4_model = true;
+        return policy::paced_prefill_tokens(policy_cfg, planned, decoding, prefill_ns_per_tok, in);
     }
 
     bool step() {
         poll_prefill_timing();
+        step_snap_valid = false;
+        step_dec_active = 0;
         std::shared_ptr<Request> prefilling;
+        std::vector<std::shared_ptr<Request>> pf_reqs;
         bool decoding = false;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
             if (slot.request->decoding) {
+                ++step_dec_active;
                 // A request runs a decode step unless its kept logits still wait for their mask.
                 decoding = decoding || !slot.request->awaiting_sample || mask_ready(*slot.request);
-            } else if (!prefilling || prefills_before(*slot.request, *prefilling)) {
-                prefilling = slot.request;
+            } else if (policy_legacy) {
+                if (!prefilling || prefills_before(*slot.request, *prefilling)) {
+                    prefilling = slot.request;
+                }
+            } else {
+                pf_reqs.push_back(slot.request);
+            }
+        }
+        if (!policy_legacy && !pf_reqs.empty()) {
+            const auto now = Clock::now();
+            std::vector<policy::PrefillCandidate> pf_cands;
+            pf_cands.reserve(pf_reqs.size());
+            for (std::size_t i = 0; i < pf_reqs.size(); ++i) {
+                const Request& r = *pf_reqs[i];
+                policy::PrefillCandidate c;
+                c.id            = r.id;
+                c.lpm_key       = r.pfx_cp.count > 0 ? r.pfx_cp.hashes[0] : 0ULL;
+                c.prompt_tokens = static_cast<std::uint32_t>(r.prompt_tokens.size());
+                c.prefilled     = r.prefilled;
+                std::uint32_t shared = r.reused;
+                for (std::size_t j = 0; j < pf_reqs.size(); ++j) {
+                    if (j != i) {
+                        shared = std::max(shared,
+                                          common_prefix_tokens(r.pfx_cp, pf_reqs[j]->pfx_cp));
+                    }
+                }
+                c.shared_prefix_tokens = shared;
+                c.progress_age_s       = std::max(0.0, seconds(r.progress, now));
+                pf_cands.push_back(c);
+            }
+            if (const auto idx = policy::select_next_prefill(policy_cfg, pf_cands);
+                idx && *idx < pf_reqs.size()) {
+                prefilling = pf_reqs[*idx];
             }
         }
         // The next prompt may wait for a state that another is still on its way to: the step is
@@ -1860,19 +2068,37 @@ struct SequenceCore<Instance>::Impl {
         }
         const auto prefill_ready = [&]() -> bool {
             if (!decoding) { return true; }
-            if (prefill_stall_budget_ms == 0) {
-                return decode_run >= decode_rounds_before(*prefilling, decoding);
+            if (policy_legacy) {
+                if (prefill_stall_budget_ms == 0) {
+                    return decode_run >= decode_rounds_before(*prefilling, decoding);
+                }
+                if (decode_run == 0) { return false; }
+                const std::uint32_t next_toks = planned_prefill_tokens(*prefilling, decoding);
+                const double pred_prefill_ns  = static_cast<double>(next_toks) * prefill_ns_per_tok;
+                const double ratio            = decode_duty_share / (1.0 - decode_duty_share);
+                const double target_decode_ns = std::min(pred_prefill_ns * ratio, 1500000000.0);
+                return decode_burst_ns >= target_decode_ns;
             }
-            if (decode_run == 0) { return false; }
             const std::uint32_t next_toks = planned_prefill_tokens(*prefilling, decoding);
-            const double pred_prefill_ns  = static_cast<double>(next_toks) * prefill_ns_per_tok;
-            const double ratio            = decode_duty_share / (1.0 - decode_duty_share);
-            const double target_decode_ns = std::min(pred_prefill_ns * ratio, 1500000000.0);
-            return decode_burst_ns >= target_decode_ns;
+            const auto& snap              = cached_step_snap();
+            const double fe               = compute_f_evict(snap);
+            double oldest_wait_s          = 0.0;
+            if (policy_cfg.ttft_guard_s > 0.0) {
+                std::lock_guard lock(queue_mutex);
+                if (!pending.empty()) {
+                    oldest_wait_s = std::max(0.0, seconds(pending.front()->submitted, Clock::now()));
+                }
+            }
+            return policy::prefill_duty_ready(policy_cfg, decoding, decode_run, next_toks,
+                                              prefill_ns_per_tok, decode_burst_ns,
+                                              decode_rounds_per_prefill, policy_cfg.prefill_chunk,
+                                              oldest_wait_s, step_dec_active, fe);
         };
         if (prefilling && prefill_ready()) {
-            decode_run      = 0;
-            decode_burst_ns = 0.0;
+            const double burst_ms_before_reset = decode_burst_ns * 1e-6;
+            last_decode_burst_ms               = burst_ms_before_reset;
+            decode_run                         = 0;
+            decode_burst_ns                    = 0.0;
             try {
                 shared_prefill_step(prefilling, decoding);
             } catch (...) { fail(prefilling, std::current_exception()); }
@@ -2364,11 +2590,12 @@ struct SequenceCore<Instance>::Impl {
                 auto tokens     = store.images()[image].tokens;
                 auto media      = store.images()[image].media;
                 const auto path = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media)) {
+                if (restore_stored(r.slot, tokens, media, &r.restore_ms)) {
                     forget(slot);
                     slot.fed     = std::move(tokens);
                     slot.media   = std::move(media);
                     r.reuse_path = path;
+                    r.src_cache  = "l2";
                     r.reused = r.prefilled = from_store;
                     place_departure(r, from_store);
                     place_checkpoint(r, from_store);
@@ -2438,7 +2665,7 @@ struct SequenceCore<Instance>::Impl {
                     prefill_ev_pos          = r.prefilled;
                     prefill_ev_planned      = planned_tok > 0 ? planned_tok : n;
                     prefill_ev_paced        = was_paced;
-                    prefill_ev_dec_burst_ms = decode_burst_ns * 1e-6;
+                    prefill_ev_dec_burst_ms = last_decode_burst_ms;
                     std::uint32_t dn = 0, pw = 0;
                     for (const Slot& sl : slots) {
                         if (!sl.request) { continue; }
@@ -3193,14 +3420,33 @@ struct SequenceCore<Instance>::Impl {
     // run one speculative round together, the rest one batched decode step.
     void decode_step() {
         std::vector<std::shared_ptr<Request>> alone, batch, speculative, drafting;
+        std::vector<std::uint32_t> drafting_caps;
         std::vector<std::vector<TokenId>> proposals;
         // Which of the round's proposals came from a context lookup.
         std::vector<char> looked_up;
         std::size_t decoding = 0;
+        bool any_logprobs    = false;
         for (const Slot& slot : slots) {
-            if (slot.request && slot.request->decoding) { ++decoding; }
+            if (slot.request && slot.request->decoding) {
+                ++decoding;
+                any_logprobs = any_logprobs || slot.request->options.execution.logprobs;
+            }
         }
-        // The drafter's drafts a round, and a context lookup's.
+        const bool use_dynamic_borrow =
+            !policy_legacy &&
+            policy_cfg.draft_budget_mode == policy::DraftBudgetMode::DynamicBorrow &&
+            !any_logprobs && decoding > 0 && decoding <= policy::kDraftRowPool &&
+            (model_drafts > 0 || lookup_drafts > 0);
+
+        struct SpecCand {
+            std::shared_ptr<Request> req;
+            bool lookup_match            = false;
+            std::uint32_t max_draft_room = 0;
+            std::vector<TokenId> lookup_proposal;
+        };
+        std::vector<SpecCand> spec_cands;
+
+        // The drafter's drafts a round, and a context lookup's (legacy static-equal path).
         const std::uint32_t steps        = round_drafts(decoding, model_drafts);
         const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
@@ -3219,6 +3465,39 @@ struct SequenceCore<Instance>::Impl {
             }
             if (request->feed.size() > 1) {
                 alone.push_back(request);
+                continue;
+            }
+            if (use_dynamic_borrow) {
+                if (speculates(*request)) {
+                    const auto budget_rem = request->output.model_token_budget_remaining(
+                        request->budget->remaining());
+                    const std::uint32_t max_draft_room = std::min<std::uint32_t>(
+                        max_context - request->position - 1U,
+                        budget_rem > 1U
+                            ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                                  budget_rem - 1U, std::numeric_limits<std::uint32_t>::max()))
+                            : 0U);
+                    const std::uint32_t probe_room =
+                        std::min<std::uint32_t>({lookup_drafts, 15U, max_draft_room});
+                    std::vector<TokenId> proposal(probe_room);
+                    const std::uint32_t found =
+                        probe_room != 0U ? lookup(*request, probe_room, proposal.data()) : 0U;
+                    if (found != 0U) {
+                        proposal.resize(found);
+                        spec_cands.push_back(SpecCand{.req             = request,
+                                                      .lookup_match    = true,
+                                                      .max_draft_room  = max_draft_room,
+                                                      .lookup_proposal = std::move(proposal)});
+                        continue;
+                    }
+                    if (model_drafts > 0U && max_draft_room > 0U) {
+                        spec_cands.push_back(SpecCand{.req            = request,
+                                                      .lookup_match   = false,
+                                                      .max_draft_room = max_draft_room});
+                        continue;
+                    }
+                }
+                batch.push_back(request);
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
@@ -3241,21 +3520,33 @@ struct SequenceCore<Instance>::Impl {
             batch.push_back(request);
         }
         if (alone.empty() && batch.empty() && speculative.empty() && drafting.empty() &&
-            deferred.empty()) {
+            spec_cands.empty() && deferred.empty()) {
             return;
         }
         // The decoding requests alone, every one drafting: a step the batch gate times, plain while
         // plain steps of that many requests commit tokens faster than rounds.
-        const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
-                                 speculative.size() + drafting.size() == decoding;
-        if (batch_gated && decoding == 1) { batch_gate.lone((speculative.empty() ? drafting : speculative).front()->id); }
+        const std::size_t spec_total =
+            use_dynamic_borrow ? spec_cands.size() : (speculative.size() + drafting.size());
+        const bool batch_gated =
+            deferred.empty() && alone.empty() && batch.empty() && spec_total == decoding;
+        if (batch_gated && decoding == 1) {
+            const auto& lone_req = use_dynamic_borrow
+                                       ? spec_cands.front().req
+                                       : (speculative.empty() ? drafting : speculative).front();
+            batch_gate.lone(lone_req->id);
+        }
         if (batch_gated && !batch_gate.speculates(decoding)) {
-            batch.insert(batch.end(), speculative.begin(), speculative.end());
-            batch.insert(batch.end(), drafting.begin(), drafting.end());
-            drafting.clear();
-            speculative.clear();
-            proposals.clear();
-            looked_up.clear();
+            if (use_dynamic_borrow) {
+                for (auto& sc : spec_cands) { batch.push_back(std::move(sc.req)); }
+                spec_cands.clear();
+            } else {
+                batch.insert(batch.end(), speculative.begin(), speculative.end());
+                batch.insert(batch.end(), drafting.begin(), drafting.end());
+                drafting.clear();
+                speculative.clear();
+                proposals.clear();
+                looked_up.clear();
+            }
         }
         std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gated_from;
         if (batch_gated) {
@@ -3263,6 +3554,9 @@ struct SequenceCore<Instance>::Impl {
                 for (const auto& request : *group) {
                     gated_from.emplace_back(request, request->generated.size());
                 }
+            }
+            for (const auto& sc : spec_cands) {
+                gated_from.emplace_back(sc.req, sc.req->generated.size());
             }
         }
         const auto start = Clock::now();
@@ -3272,42 +3566,169 @@ struct SequenceCore<Instance>::Impl {
         struct DecPre { std::shared_ptr<Request> req; std::size_t gen_before; std::uint32_t pos_before; };
         std::vector<DecPre> dec_pre;
         if (step_trace_writer.enabled()) {
-            dec_pre.reserve(alone.size() + batch.size() + speculative.size() + drafting.size());
+            dec_pre.reserve(alone.size() + batch.size() + speculative.size() + drafting.size() +
+                            spec_cands.size());
             for (const auto* g : {&alone, &batch, &speculative, &drafting}) {
                 for (const auto& rq : *g) {
                     dec_pre.push_back({rq, rq->generated.size(), rq->position});
                 }
             }
+            for (const auto& sc : spec_cands) {
+                dec_pre.push_back({sc.req, sc.req->generated.size(), sc.req->position});
+            }
         }
         // With --adaptive-mtp the drafter proposes the width the controller expects to commit the
-        // most tokens a unit of round time, 1..steps.
+        // most tokens a unit of round time.
         std::uint32_t window = steps;
-        if (mtp_controller && !drafting.empty()) {
-            std::vector<const runtime::MtpAdaptiveSignal*> signals;
-            std::vector<std::uint32_t> available, room;
-            std::uint64_t cohort = 1469598103934665603ULL;
-            for (const auto& request : drafting) {
-                signals.push_back(&request->mtp_signal);
-                const auto budget = request->output.model_token_budget_remaining(
-                    request->budget->remaining());
-                room.push_back(static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                    {static_cast<std::uint64_t>(budget),
-                     static_cast<std::uint64_t>(max_context - request->position), 1U << 20})));
-                available.push_back(std::min(steps, room.back() > 0 ? room.back() - 1U : 0U));
-                cohort = (cohort ^ (static_cast<std::uint64_t>(request->slot) << 32U |
-                                    static_cast<std::uint32_t>(
-                                        request->admitted.time_since_epoch().count()))) *
-                         1099511628211ULL;
+        if (use_dynamic_borrow && !spec_cands.empty()) {
+            const std::uint32_t pool_drafts =
+                policy::kDraftRowPool > spec_cands.size()
+                    ? static_cast<std::uint32_t>(policy::kDraftRowPool - spec_cands.size())
+                    : 0U;
+            const std::uint32_t max_mtp_cap = std::min(model_drafts, pool_drafts);
+            window = max_mtp_cap;
+            if (mtp_controller && max_mtp_cap > 0U) {
+                std::vector<const runtime::MtpAdaptiveSignal*> signals;
+                std::vector<std::uint32_t> available, room;
+                std::uint64_t cohort = 1469598103934665603ULL;
+                for (const auto& sc : spec_cands) {
+                    if (sc.lookup_match) { continue; }
+                    signals.push_back(&sc.req->mtp_signal);
+                    const auto budget = sc.req->output.model_token_budget_remaining(
+                        sc.req->budget->remaining());
+                    room.push_back(static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        {static_cast<std::uint64_t>(budget),
+                         static_cast<std::uint64_t>(max_context - sc.req->position), 1U << 20})));
+                    available.push_back(
+                        std::min(max_mtp_cap, room.back() > 0 ? room.back() - 1U : 0U));
+                    cohort = (cohort ^ (static_cast<std::uint64_t>(sc.req->slot) << 32U |
+                                        static_cast<std::uint32_t>(
+                                            sc.req->admitted.time_since_epoch().count()))) *
+                             1099511628211ULL;
+                }
+                if (!signals.empty()) {
+                    window = std::clamp<std::uint32_t>(
+                        mtp_controller->select(signals, available, room, cohort), 1U, max_mtp_cap);
+                }
             }
-            window = std::clamp<std::uint32_t>(
-                mtp_controller->select(signals, available, room, cohort), 1, steps);
-        }
-        if (!drafting.empty()) {
-            auto drafted = drafter_proposals(drafting, window);
-            for (std::size_t j = 0; j < drafting.size(); ++j) {
-                proposals.push_back(std::move(drafted[j]));
-                speculative.push_back(drafting[j]);
-                looked_up.push_back(0);
+            std::vector<policy::DraftSlotInput> draft_inputs;
+            draft_inputs.reserve(spec_cands.size());
+            for (const auto& sc : spec_cands) {
+                policy::DraftSlotInput in;
+                if (sc.lookup_match) {
+                    in.lookup_match = true;
+                    in.accept_rate  = policy_cfg.lookup_marginal[0];
+                    in.widest       = static_cast<std::uint32_t>(sc.lookup_proposal.size());
+                } else {
+                    in.lookup_match = false;
+                    in.widest       = std::min(window, sc.max_draft_room);
+                    const auto& sp  = sc.req->speculative;
+                    const std::uint64_t mtp_d =
+                        sp.drafted_tokens > sp.ngram_drafted_tokens
+                            ? (sp.drafted_tokens - sp.ngram_drafted_tokens)
+                            : 0ULL;
+                    const std::uint64_t mtp_a =
+                        sp.accepted_tokens > sp.ngram_accepted_tokens
+                            ? (sp.accepted_tokens - sp.ngram_accepted_tokens)
+                            : 0ULL;
+                    double rate =
+                        mtp_d >= 4ULL
+                            ? std::clamp(static_cast<double>(mtp_a) / static_cast<double>(mtp_d),
+                                         0.0, 1.0)
+                            : mtp_global_accept_ewma;
+                    if (in.widest > 0U && sc.req->mtp_signal.needs_probe()) {
+                        rate = std::max(rate, 0.05);
+                    }
+                    in.accept_rate = rate;
+                    if (sc.req->mtp_signal.warmed()) {
+                        in.has_mtp_marginal = true;
+                        for (std::uint32_t d = 0; d < 4U; ++d) {
+                            in.mtp_marginal[d] =
+                                static_cast<double>(sc.req->mtp_signal.marginal_survival(d));
+                        }
+                        if (in.widest > 0U && sc.req->mtp_signal.needs_probe()) {
+                            in.mtp_marginal[0] = std::max(in.mtp_marginal[0], 0.05);
+                        }
+                    }
+                }
+                draft_inputs.push_back(in);
+            }
+            // Guaranteed: b <= sum(alloc_rows) <= 16 (fits kernels::projection_tokens & together_graphs).
+            const std::vector<policy::u32> alloc_rows =
+                policy::allocate_draft_rows(policy_cfg, draft_inputs);
+            std::vector<std::shared_ptr<Request>> zero_draft_spec;
+            std::uint32_t max_draft_cap = 0;
+            for (std::size_t i = 0; i < spec_cands.size(); ++i) {
+                const std::uint32_t take = alloc_rows[i] > 1U ? (alloc_rows[i] - 1U) : 0U;
+                auto& sc                 = spec_cands[i];
+                if (sc.lookup_match) {
+                    const std::uint32_t keep =
+                        std::min<std::uint32_t>(take, static_cast<std::uint32_t>(sc.lookup_proposal.size()));
+                    if (keep > 0U) {
+                        sc.lookup_proposal.resize(keep);
+                        proposals.push_back(std::move(sc.lookup_proposal));
+                        speculative.push_back(std::move(sc.req));
+                        looked_up.push_back(1);
+                    } else {
+                        zero_draft_spec.push_back(std::move(sc.req));
+                    }
+                } else if (take > 0U) {
+                    drafting.push_back(std::move(sc.req));
+                    drafting_caps.push_back(take);
+                    max_draft_cap = std::max(max_draft_cap, take);
+                } else {
+                    zero_draft_spec.push_back(std::move(sc.req));
+                }
+            }
+            if (!drafting.empty()) {
+                auto drafted = drafter_proposals(drafting, max_draft_cap);
+                for (std::size_t j = 0; j < drafting.size(); ++j) {
+                    if (drafted[j].size() > drafting_caps[j]) {
+                        drafted[j].resize(drafting_caps[j]);
+                    }
+                    proposals.push_back(std::move(drafted[j]));
+                    speculative.push_back(drafting[j]);
+                    looked_up.push_back(0);
+                }
+            }
+            if (speculative.empty()) {
+                for (auto& rq : zero_draft_spec) { batch.push_back(std::move(rq)); }
+            } else {
+                for (auto& rq : zero_draft_spec) {
+                    proposals.emplace_back();
+                    speculative.push_back(std::move(rq));
+                    looked_up.push_back(0);
+                }
+            }
+        } else {
+            if (mtp_controller && !drafting.empty()) {
+                std::vector<const runtime::MtpAdaptiveSignal*> signals;
+                std::vector<std::uint32_t> available, room;
+                std::uint64_t cohort = 1469598103934665603ULL;
+                for (const auto& request : drafting) {
+                    signals.push_back(&request->mtp_signal);
+                    const auto budget = request->output.model_token_budget_remaining(
+                        request->budget->remaining());
+                    room.push_back(static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        {static_cast<std::uint64_t>(budget),
+                         static_cast<std::uint64_t>(max_context - request->position), 1U << 20})));
+                    available.push_back(std::min(steps, room.back() > 0 ? room.back() - 1U : 0U));
+                    cohort = (cohort ^ (static_cast<std::uint64_t>(request->slot) << 32U |
+                                        static_cast<std::uint32_t>(
+                                            request->admitted.time_since_epoch().count()))) *
+                             1099511628211ULL;
+                }
+                window = std::clamp<std::uint32_t>(
+                    mtp_controller->select(signals, available, room, cohort), 1, steps);
+            }
+            if (!drafting.empty()) {
+                drafting_caps.assign(drafting.size(), window);
+                auto drafted = drafter_proposals(drafting, window);
+                for (std::size_t j = 0; j < drafting.size(); ++j) {
+                    proposals.push_back(std::move(drafted[j]));
+                    speculative.push_back(drafting[j]);
+                    looked_up.push_back(0);
+                }
             }
         }
         if (!deferred.empty()) { sample_deferred(deferred); }
@@ -3340,11 +3761,15 @@ struct SequenceCore<Instance>::Impl {
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up, window); }
         const double step_seconds = seconds(start, Clock::now());
-        // The controller times rounds of the drafter's proposals alone: a step that ran nothing
-        // else and looked nothing up.
-        if (mtp_controller && !drafting.empty() && alone.empty() && batch.empty() &&
-            deferred.empty() &&
-            std::none_of(looked_up.begin(), looked_up.end(), [](char l) { return l != 0; })) {
+        // The controller times rounds of uniform drafter proposals alone: a step that ran nothing
+        // else, looked nothing up, and proposed `window` drafts for every verified row.
+        const bool uniform_mtp_round =
+            !drafting.empty() && drafting.size() == speculative.size() && window >= 1U &&
+            alone.empty() && batch.empty() && deferred.empty() &&
+            std::none_of(looked_up.begin(), looked_up.end(), [](char l) { return l != 0; }) &&
+            std::all_of(drafting_caps.begin(), drafting_caps.end(),
+                        [&](std::uint32_t c) { return c == window; });
+        if (mtp_controller && uniform_mtp_round) {
             mtp_controller->observe_execution(static_cast<std::uint32_t>(speculative.size()), window,
                                               step_seconds);
         }
@@ -3798,10 +4223,16 @@ struct SequenceCore<Instance>::Impl {
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
-            } else if (mtp_controller) {
+            } else if (draft_extents[j] > 0) {
                 r.mtp_signal.observe(draft_extents[j], std::uint32_t(drafts_n));
-                ++r.speculative.rounds_per_window[window - 1];
-                if (mtp_controller->transitioned()) { ++r.speculative.window_transitions; }
+                const double rate =
+                    static_cast<double>(drafts_n) / static_cast<double>(draft_extents[j]);
+                mtp_global_accept_ewma = 0.90 * mtp_global_accept_ewma + 0.10 * rate;
+                if (mtp_controller && window >= 1U &&
+                    window <= r.speculative.rounds_per_window.size()) {
+                    ++r.speculative.rounds_per_window[window - 1];
+                    if (mtp_controller->transitioned()) { ++r.speculative.window_transitions; }
+                }
             }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
                 ++r.speculative.accepted_per_position[i];
@@ -4089,6 +4520,7 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
     auto request = std::make_shared<Request>();
     request->prompt_tokens =
         std::vector<TokenId>(prompt.token_ids().begin(), prompt.token_ids().end());
+    request->pfx_cp = compute_prefix_checkpoints(request->prompt_tokens);
     {
         const auto& data     = models::qwen3_5::PreparedPromptAccess::view(prompt);
         const auto& identity = data.identity;

@@ -203,21 +203,53 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
                     }
                     continue;
                 }
-                arguments_.push_back(byte);
                 if (in_string_) {
                     if (escaped_) {
                         escaped_ = false;
+                        arguments_.push_back(byte);
                     } else if (byte == '\\') {
                         escaped_ = true;
+                        arguments_.push_back(byte);
                     } else if (byte == '"') {
                         in_string_ = false;
+                        arguments_.push_back(byte);
+                    } else if (const auto u = static_cast<unsigned char>(byte); u < 0x20U) {
+                        switch (u) {
+                        case '\b':
+                            arguments_.append("\\b");
+                            break;
+                        case '\f':
+                            arguments_.append("\\f");
+                            break;
+                        case '\n':
+                            arguments_.append("\\n");
+                            break;
+                        case '\r':
+                            arguments_.append("\\r");
+                            break;
+                        case '\t':
+                            arguments_.append("\\t");
+                            break;
+                        default: {
+                            constexpr char kHex[] = "0123456789abcdef";
+                            const char escape[6]  = {'\\', 'u', '0', '0', kHex[u >> 4U],
+                                                     kHex[u & 0x0FU]};
+                            arguments_.append(escape, sizeof(escape));
+                            break;
+                        }
+                        }
+                    } else {
+                        arguments_.push_back(byte);
                     }
-                } else if (byte == '"') {
-                    in_string_ = true;
-                } else if (byte == '{' || byte == '[') {
-                    ++depth_;
-                } else if (byte == '}' || byte == ']') {
-                    closed = --depth_ == 0;
+                } else {
+                    arguments_.push_back(byte);
+                    if (byte == '"') {
+                        in_string_ = true;
+                    } else if (byte == '{' || byte == '[') {
+                        ++depth_;
+                    } else if (byte == '}' || byte == ']') {
+                        closed = --depth_ == 0;
+                    }
                 }
             }
             region_.append(pending_, 0, at);

@@ -1675,7 +1675,7 @@ int index_rows(int context, int n) {
     constexpr std::int64_t kBytes = std::int64_t(264) << 20;
     const std::int64_t fit = kBytes / (index_stride(context) * std::int64_t(sizeof(unsigned)));
     return int(
-        std::min<std::int64_t>(n, std::max<std::int64_t>(128, fit / kIndexTokens * kIndexTokens)));
+        std::min<std::int64_t>(n, std::max<std::int64_t>(16, fit / kIndexTokens * kIndexTokens)));
 }
 
 template <class G>
