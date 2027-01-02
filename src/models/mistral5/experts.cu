@@ -876,6 +876,350 @@ constexpr std::size_t narrow_workspace_bytes() {
 }
 
 template <int K>
+__device__ __forceinline__ void narrow_quantize_x_warp(const B* __restrict__ x,
+                                                       __half* __restrict__ x_fp16,
+                                                       float* __restrict__ x_sc, int tok,
+                                                       int lane) {
+    constexpr int kVecs  = K / 8;
+    constexpr int kIters = kVecs / 32;
+    const auto* src      = reinterpret_cast<const uint4*>(x + std::int64_t(tok) * K);
+    uint4 vals[kIters];
+    float m = 0.0f;
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        const uint4 v   = src[it * 32 + lane];
+        vals[it]        = v;
+        const float2 a0 = pair_of(v.x), a1 = pair_of(v.y);
+        const float2 a2 = pair_of(v.z), a3 = pair_of(v.w);
+        m = fmaxf(m, fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a1.x), fabsf(a1.y))));
+        m = fmaxf(m, fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a3.x), fabsf(a3.y))));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, off));
+    }
+    float sc = 0.0f, inv_sc = 0.0f;
+    if (m > 0.0f) {
+        const int exp_biased = int((__float_as_uint(m) >> 23) & 0xffu);
+        const int sc_biased  = max(1, min(253, exp_biased - 14));
+        sc                   = __uint_as_float(unsigned(sc_biased) << 23);
+        inv_sc               = __uint_as_float(unsigned(254 - sc_biased) << 23);
+    }
+    if (lane == 0) { x_sc[tok] = sc; }
+    auto* dst = reinterpret_cast<uint4*>(x_fp16 + std::int64_t(tok) * K);
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        const uint4 v    = vals[it];
+        const float2 a0  = pair_of(v.x), a1 = pair_of(v.y);
+        const float2 a2  = pair_of(v.z), a3 = pair_of(v.w);
+        const __half2 h0 = __floats2half2_rn(a0.x * inv_sc, a0.y * inv_sc);
+        const __half2 h1 = __floats2half2_rn(a1.x * inv_sc, a1.y * inv_sc);
+        const __half2 h2 = __floats2half2_rn(a2.x * inv_sc, a2.y * inv_sc);
+        const __half2 h3 = __floats2half2_rn(a3.x * inv_sc, a3.y * inv_sc);
+        dst[it * 32 + lane] = make_uint4(*reinterpret_cast<const unsigned*>(&h0),
+                                         *reinterpret_cast<const unsigned*>(&h1),
+                                         *reinterpret_cast<const unsigned*>(&h2),
+                                         *reinterpret_cast<const unsigned*>(&h3));
+    }
+}
+
+// Zero-barrier, zero-SMEM, zero-atomic narrow planner + concurrent BF16->FP16 x quantizer for
+// pairs <= 64 (n=1..6 @ routes=10, n=1..8 @ routes=8).
+// Warp-level __match_any_sync first-occurrence deduplication adapted from 1CatRT
+// (1Cat-vLLM 2.3.0 moe_latent_router.cuh, LicenseRef-MITNC-1.0, Copyright (c) 2025-2026 1CatAI).
+template <int K>
+__global__ void __launch_bounds__(256)
+    compact_narrow_warp_kernel(const int* __restrict__ ids, int pairs, int count,
+                               const B* __restrict__ x, int n, NarrowPlan* __restrict__ plan,
+                               __half* __restrict__ x_fp16, float* __restrict__ x_sc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    static_assert(K % 256 == 0);
+    const int tid       = int(threadIdx.x);
+    const int warp      = tid >> 5;
+    const int lane      = tid & 31;
+    const int num_warps = int(blockDim.x) >> 5;
+
+    if (warp == 0) {
+        const unsigned lt_mask = (1u << lane) - 1u;
+        int e0                 = -1;
+        if (lane < pairs) {
+            const int raw = __ldg(ids + lane);
+            if (raw >= 0 && raw < count) { e0 = raw; }
+        }
+        const unsigned valid0 = __ballot_sync(0xffffffffu, e0 >= 0);
+        const unsigned m00    = __match_any_sync(0xffffffffu, e0) & valid0;
+
+        if (pairs <= 32) {
+            const int first0    = (e0 >= 0) ? (__ffs(m00) - 1) : 0;
+            const bool is_head0 = (e0 >= 0) && (first0 == lane);
+            const int cnt0      = is_head0 ? __popc(m00) : 0;
+            const int rank0     = __popc(m00 & lt_mask);
+
+            int c0_inc = cnt0;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int prev = __shfl_up_sync(0xffffffffu, c0_inc, off);
+                if (lane >= off) { c0_inc += prev; }
+            }
+            const int c0_exc      = c0_inc - cnt0;
+            const int total_pairs = __shfl_sync(0xffffffffu, c0_inc, 31);
+            const unsigned heads0 = __ballot_sync(0xffffffffu, is_head0);
+            const int num_active  = __popc(heads0);
+            const int base0       = __shfl_sync(0xffffffffu, c0_exc, first0);
+
+            if (e0 >= 0) {
+                plan->sorted_pairs[base0 + rank0] = lane;
+                if (is_head0) {
+                    const int g          = __popc(heads0 & lt_mask);
+                    plan->expert_id[g]   = e0;
+                    plan->pair_offset[g] = base0;
+                }
+            }
+            if (lane == 0) {
+                plan->active_count            = num_active;
+                plan->pair_offset[num_active] = total_pairs;
+            }
+        } else {
+            const int s2 = pairs - 32;
+            int e1       = -1;
+            if (lane < s2) {
+                const int raw = __ldg(ids + 32 + lane);
+                if (raw >= 0 && raw < count) { e1 = raw; }
+            }
+            const unsigned valid1 = __ballot_sync(0xffffffffu, e1 >= 0);
+            const unsigned m11    = __match_any_sync(0xffffffffu, e1) & valid1;
+
+            unsigned m01 = 0u;
+            unsigned m10 = 0u;
+#pragma unroll 1
+            for (int j = 0; j < s2; ++j) {
+                const int ej        = __shfl_sync(0xffffffffu, e1, j);
+                const bool hit      = (ej >= 0) && (e0 == ej);
+                const unsigned hit0 = __ballot_sync(0xffffffffu, hit);
+                if (hit) { m01 |= (1u << j); }
+                if (lane == j) { m10 = hit0; }
+            }
+
+            const int first0    = (e0 >= 0) ? (__ffs(m00) - 1) : 0;
+            const bool is_head0 = (e0 >= 0) && (first0 == lane);
+            const int cnt0      = is_head0 ? (__popc(m00) + __popc(m01)) : 0;
+            const int rank0     = __popc(m00 & lt_mask);
+
+            const int first1_in_0 = (m10 != 0u) ? (__ffs(m10) - 1) : 0;
+            const int first1_in_1 = (e1 >= 0) ? (__ffs(m11) - 1) : 0;
+            const bool is_head1   = (e1 >= 0) && (m10 == 0u) && (first1_in_1 == lane);
+            const int cnt1        = is_head1 ? __popc(m11) : 0;
+            const int rank1       = __popc(m10) + __popc(m11 & lt_mask);
+
+            int c0_inc = cnt0;
+            int c1_inc = cnt1;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int n0 = __shfl_up_sync(0xffffffffu, c0_inc, off);
+                const int n1 = __shfl_up_sync(0xffffffffu, c1_inc, off);
+                if (lane >= off) {
+                    c0_inc += n0;
+                    c1_inc += n1;
+                }
+            }
+            const int c0_exc      = c0_inc - cnt0;
+            const int c1_exc      = c1_inc - cnt1;
+            const int tot0        = __shfl_sync(0xffffffffu, c0_inc, 31);
+            const int tot1        = __shfl_sync(0xffffffffu, c1_inc, 31);
+            const int total_pairs = tot0 + tot1;
+
+            const unsigned heads0 = __ballot_sync(0xffffffffu, is_head0);
+            const unsigned heads1 = __ballot_sync(0xffffffffu, is_head1);
+            const int ng0         = __popc(heads0);
+            const int num_active  = ng0 + __popc(heads1);
+
+            const int base0     = __shfl_sync(0xffffffffu, c0_exc, first0);
+            const int b1_from_0 = __shfl_sync(0xffffffffu, c0_exc, first1_in_0);
+            const int b1_from_1 = __shfl_sync(0xffffffffu, c1_exc, first1_in_1);
+            const int base1     = (m10 != 0u) ? b1_from_0 : (tot0 + b1_from_1);
+
+            if (e0 >= 0) {
+                plan->sorted_pairs[base0 + rank0] = lane;
+                if (is_head0) {
+                    const int g          = __popc(heads0 & lt_mask);
+                    plan->expert_id[g]   = e0;
+                    plan->pair_offset[g] = base0;
+                }
+            }
+            if (e1 >= 0) {
+                plan->sorted_pairs[base1 + rank1] = 32 + lane;
+                if (is_head1) {
+                    const int g          = ng0 + __popc(heads1 & lt_mask);
+                    plan->expert_id[g]   = e1;
+                    plan->pair_offset[g] = base1;
+                }
+            }
+            if (lane == 0) {
+                plan->active_count            = num_active;
+                plan->pair_offset[num_active] = total_pairs;
+            }
+        }
+    } else {
+        const int x_warps = num_warps - 1;
+        for (int tok = warp - 1; tok < n; tok += x_warps) {
+            narrow_quantize_x_warp<K>(x, x_fp16, x_sc, tok, lane);
+        }
+    }
+#else
+    (void)ids;
+    (void)pairs;
+    (void)count;
+    (void)x;
+    (void)n;
+    (void)plan;
+    (void)x_fp16;
+    (void)x_sc;
+#endif
+}
+
+// Warp-coalesced __match_any_sync histogram + 8-warp parallel prefix scan for 64 < pairs <= 320.
+// Parallel 2-level scan adapted from 1CatRT (1Cat-vLLM 2.3.0 moe_latent_router.cuh,
+// LicenseRef-MITNC-1.0, Copyright (c) 2025-2026 1CatAI).
+template <int K>
+__global__ void __launch_bounds__(256)
+    compact_narrow_mid_kernel(const int* __restrict__ ids, int pairs, int count,
+                              const B* __restrict__ x, int n, NarrowPlan* __restrict__ plan,
+                              __half* __restrict__ x_fp16, float* __restrict__ x_sc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    static_assert(experts <= 512);
+    static_assert(kMaxNarrowPairs <= 512);
+    static_assert(K % 256 == 0);
+    __shared__ int s_count[512];
+    __shared__ int s_start[512];
+    __shared__ int s_pos[kMaxNarrowPairs];
+    __shared__ int s_w_act[16];
+    __shared__ int s_w_cnt[16];
+
+    const int tid          = int(threadIdx.x);
+    const int warp         = tid >> 5;
+    const int lane         = tid & 31;
+    const unsigned lt_mask = (1u << lane) - 1u;
+
+    s_count[tid] = 0;
+    if (count > 256) { s_count[tid + 256] = 0; }
+    __syncthreads();
+
+    auto hist_chunk = [&](int idx) -> int {
+        int e = -1;
+        if (idx < pairs) {
+            const int raw = __ldg(ids + idx);
+            if (raw >= 0 && raw < count) { e = raw; }
+        }
+        const unsigned valid = __ballot_sync(0xffffffffu, e >= 0);
+        const unsigned m     = __match_any_sync(0xffffffffu, e) & valid;
+        const int first_lane = (e >= 0) ? (__ffs(m) - 1) : 0;
+        const bool is_whead  = (e >= 0) && (first_lane == lane);
+        const int wcnt       = is_whead ? __popc(m) : 0;
+        const int wrank      = __popc(m & lt_mask);
+        const int wbase_own  = is_whead ? atomicAdd(&s_count[e], wcnt) : 0;
+        const int wbase      = __shfl_sync(0xffffffffu, wbase_own, first_lane);
+        if (e >= 0) { s_pos[idx] = wbase + wrank; }
+        return e;
+    };
+
+    const int e0 = hist_chunk(tid);
+    const int e1 = (pairs > 256) ? hist_chunk(tid + 256) : -1;
+    __syncthreads();
+
+    const int c0         = (tid < count) ? s_count[tid] : 0;
+    const unsigned mask0 = __ballot_sync(0xffffffffu, c0 > 0);
+    int off0             = c0;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int prev = __shfl_up_sync(0xffffffffu, off0, d);
+        if (lane >= d) { off0 += prev; }
+    }
+    if (lane == 31) {
+        s_w_act[warp] = __popc(mask0);
+        s_w_cnt[warp] = off0;
+    }
+
+    int c1         = 0;
+    int off1       = 0;
+    unsigned mask1 = 0u;
+    if (count > 256) {
+        const int idx1 = tid + 256;
+        c1             = (idx1 < count) ? s_count[idx1] : 0;
+        mask1          = __ballot_sync(0xffffffffu, c1 > 0);
+        off1           = c1;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int prev = __shfl_up_sync(0xffffffffu, off1, d);
+            if (lane >= d) { off1 += prev; }
+        }
+        if (lane == 31) {
+            s_w_act[warp + 8] = __popc(mask1);
+            s_w_cnt[warp + 8] = off1;
+        }
+    }
+    __syncthreads();
+
+    const int nslots = (count > 256) ? 16 : 8;
+    if (warp == 0) {
+        const int wa = (lane < nslots) ? s_w_act[lane] : 0;
+        const int wc = (lane < nslots) ? s_w_cnt[lane] : 0;
+        int wa_inc   = wa;
+        int wc_inc   = wc;
+#pragma unroll
+        for (int d = 1; d < 16; d <<= 1) {
+            const int na = __shfl_up_sync(0xffffffffu, wa_inc, d);
+            const int nc = __shfl_up_sync(0xffffffffu, wc_inc, d);
+            if (lane >= d) {
+                wa_inc += na;
+                wc_inc += nc;
+            }
+        }
+        if (lane < nslots) {
+            s_w_act[lane] = wa_inc - wa;
+            s_w_cnt[lane] = wc_inc - wc;
+        }
+        if (lane == nslots - 1) {
+            plan->active_count        = wa_inc;
+            plan->pair_offset[wa_inc] = wc_inc;
+        }
+    }
+    __syncthreads();
+
+    if (c0 > 0) {
+        const int g          = s_w_act[warp] + __popc(mask0 & lt_mask);
+        const int start      = s_w_cnt[warp] + off0 - c0;
+        plan->expert_id[g]   = tid;
+        plan->pair_offset[g] = start;
+        s_start[tid]         = start;
+    }
+    if (c1 > 0) {
+        const int g          = s_w_act[warp + 8] + __popc(mask1 & lt_mask);
+        const int start      = s_w_cnt[warp + 8] + off1 - c1;
+        plan->expert_id[g]   = tid + 256;
+        plan->pair_offset[g] = start;
+        s_start[tid + 256]   = start;
+    }
+    __syncthreads();
+
+    if (e0 >= 0) { plan->sorted_pairs[s_start[e0] + s_pos[tid]] = tid; }
+    if (e1 >= 0) { plan->sorted_pairs[s_start[e1] + s_pos[tid + 256]] = tid + 256; }
+
+    for (int tok = warp; tok < n; tok += 8) {
+        narrow_quantize_x_warp<K>(x, x_fp16, x_sc, tok, lane);
+    }
+#else
+    (void)ids;
+    (void)pairs;
+    (void)count;
+    (void)x;
+    (void)n;
+    (void)plan;
+    (void)x_fp16;
+    (void)x_sc;
+#endif
+}
+
+template <int K>
 __global__ void __launch_bounds__(256)
     compact_narrow_kernel(const int* __restrict__ ids, int pairs, int count,
                           const B* __restrict__ x, int n, NarrowPlan* __restrict__ plan,
@@ -943,50 +1287,10 @@ __global__ void __launch_bounds__(256)
     if (e2 >= 0) { plan->sorted_pairs[s_start[e2] + s_pos[tid + 256]] = tid + 256; }
 
     // 1-pass per-token BF16 -> FP16 + per-row power-of-2 scale for w1 (Up == true).
-    constexpr int kVecs  = K / 8;
-    constexpr int kIters = kVecs / 32;
-    const int warp       = tid >> 5;
-    const int lane       = tid & 31;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     for (int tok = warp; tok < n; tok += 8) {
-        const auto* src = reinterpret_cast<const uint4*>(x + std::int64_t(tok) * K);
-        uint4 vals[kIters];
-        float m = 0.0f;
-#pragma unroll
-        for (int it = 0; it < kIters; ++it) {
-            const uint4 v   = src[it * 32 + lane];
-            vals[it]        = v;
-            const float2 a0 = pair_of(v.x), a1 = pair_of(v.y);
-            const float2 a2 = pair_of(v.z), a3 = pair_of(v.w);
-            m = fmaxf(m, fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a1.x), fabsf(a1.y))));
-            m = fmaxf(m, fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a3.x), fabsf(a3.y))));
-        }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            m = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, off));
-        }
-        float sc = 0.0f, inv_sc = 0.0f;
-        if (m > 0.0f) {
-            const int exp_biased = int((__float_as_uint(m) >> 23) & 0xffu);
-            const int sc_biased  = max(1, min(253, exp_biased - 14));
-            sc                   = __uint_as_float(unsigned(sc_biased) << 23);
-            inv_sc               = __uint_as_float(unsigned(254 - sc_biased) << 23);
-        }
-        if (lane == 0) { x_sc[tok] = sc; }
-        auto* dst = reinterpret_cast<uint4*>(x_fp16 + std::int64_t(tok) * K);
-#pragma unroll
-        for (int it = 0; it < kIters; ++it) {
-            const uint4 v    = vals[it];
-            const float2 a0  = pair_of(v.x), a1 = pair_of(v.y);
-            const float2 a2  = pair_of(v.z), a3 = pair_of(v.w);
-            const __half2 h0 = __floats2half2_rn(a0.x * inv_sc, a0.y * inv_sc);
-            const __half2 h1 = __floats2half2_rn(a1.x * inv_sc, a1.y * inv_sc);
-            const __half2 h2 = __floats2half2_rn(a2.x * inv_sc, a2.y * inv_sc);
-            const __half2 h3 = __floats2half2_rn(a3.x * inv_sc, a3.y * inv_sc);
-            dst[it * 32 + lane] = make_uint4(*reinterpret_cast<const unsigned*>(&h0),
-                                             *reinterpret_cast<const unsigned*>(&h1),
-                                             *reinterpret_cast<const unsigned*>(&h2),
-                                             *reinterpret_cast<const unsigned*>(&h3));
-        }
+        narrow_quantize_x_warp<K>(x, x_fp16, x_sc, tok, lane);
     }
 }
 
@@ -998,7 +1302,7 @@ __global__ void __launch_bounds__(256)
 //   pre-converted FP16 inputs (Up) or constant 128x-scaled intermediate in [0, 256] (Down) +
 //   Volta mma.m8n8k4 direct FP32 accumulation (4 quad-pairs split 8 MXFP4 blocks, 2 warp shuffles).
 template <int K, int N, bool Up>
-__global__ void __launch_bounds__(128, 6)
+__global__ void __launch_bounds__(128, 5)
     narrow_sm70_kernel(Weight base, const void* const* table, int count,
                        const NarrowPlan* __restrict__ plan, const B* __restrict__ x,
                        const __half* __restrict__ x_fp16, const float* __restrict__ x_sc,
@@ -2056,8 +2360,19 @@ void narrow_experts(const Layer& l, const void* const* table, int count, const i
         auto* plan    = reinterpret_cast<NarrowPlan*>(base_ws);
         auto* x_fp16  = reinterpret_cast<__half*>(base_ws + narrow_x_offset());
         auto* x_sc    = reinterpret_cast<float*>(base_ws + narrow_sc_offset<latent>());
-        compact_narrow_kernel<latent><<<1, 256, 0, stream>>>(
-            ids, pairs, count, input, n, plan, x_fp16, x_sc);
+        if (fast_router_enabled()) {
+            if (pairs <= 64) {
+                const int threads = std::min(1 + n, 8) * 32;
+                compact_narrow_warp_kernel<latent><<<1, threads, 0, stream>>>(
+                    ids, pairs, count, input, n, plan, x_fp16, x_sc);
+            } else {
+                compact_narrow_mid_kernel<latent><<<1, 256, 0, stream>>>(
+                    ids, pairs, count, input, n, plan, x_fp16, x_sc);
+            }
+        } else {
+            compact_narrow_kernel<latent><<<1, 256, 0, stream>>>(
+                ids, pairs, count, input, n, plan, x_fp16, x_sc);
+        }
         const int max_active = std::min(pairs, count);
         if (l.w1_qpn) {
             narrow_qpn_w1_sm70_kernel<latent, width>

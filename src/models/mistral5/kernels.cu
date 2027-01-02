@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::models::mistral5::kernels {
@@ -293,6 +294,146 @@ struct Store {
 __global__ void activate_kernel(B* x, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) { x[i] = __float2bfloat16_rn(relu2(get(x, i))); }
+}
+
+// Adapted from 1CatRT (1Cat-vLLM 2.3.0 moe_latent_router.cuh, LicenseRef-MITNC-1.0,
+// Copyright (c) 2025-2026 1CatAI): 1-warp-per-token zero-barrier Volta router (4 warps/CTA,
+// zero __syncthreads(), zero local-memory spills). Preserves ninfer-alp's exact ops::route_order()
+// NaN/-inf semantics, tie-breaking (smaller expert ID wins), ExpertRouteBias bonus, exact
+// k=0..routes-1 FP32 weight summation order, id_map remapping, and local_ids filtering.
+__device__ __forceinline__ std::uint32_t route_rank_bits(float rank) {
+    // ops::route_order() guarantees rank is in [-FLT_MAX, +INFINITY] (no NaN, no -INFINITY).
+    // Canonicalize -0.0f -> +0.0f so -0.0f and +0.0f tie-break identically to IEEE float ==.
+    unsigned u = __float_as_uint(rank);
+    if (u == 0x80000000u) { u = 0u; }
+    return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+}
+
+__device__ __forceinline__ std::uint64_t route_shfl_u64(std::uint64_t v, int mask) {
+    const unsigned lo = __shfl_xor_sync(0xffffffffu, static_cast<unsigned>(v), mask);
+    const unsigned hi = __shfl_xor_sync(0xffffffffu, static_cast<unsigned>(v >> 32), mask);
+    return (static_cast<std::uint64_t>(hi) << 32) | lo;
+}
+
+template <class G, int WarpsPerBlock = 4>
+__global__ void __launch_bounds__(WarpsPerBlock * 32, 4)
+    route_warp_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                      int* __restrict__ ids, float* __restrict__ weights, ExpertRouteBias held,
+                      int n, int routes, int* __restrict__ local_ids, int local_first,
+                      int local_last, const int* __restrict__ id_map) {
+    static_assert(experts % 32 == 0);
+    constexpr int kItems = experts / 32;
+    __shared__ std::uint64_t s_pool[WarpsPerBlock][32];
+    __shared__ int s_ids[WarpsPerBlock][most_selected];
+
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int t    = int(blockIdx.x) * WarpsPerBlock + warp;
+    if (t >= n) { return; }
+
+    const float* lrow   = logits + std::size_t(t) * experts;
+    const bool has_held = held.enabled();
+    std::uint32_t p[kItems];
+    std::uint32_t top = 0u;
+#pragma unroll
+    for (int i = 0; i < kItems; ++i) {
+        const int e       = lane + 32 * i;
+        const float logit = __ldg(lrow + e);
+        const float base  = G::logit_bias ? logit : sigmoid(logit);
+        const float bonus = has_held ? expert_route_bonus(held, e) : 0.0f;
+        const float rank  = ops::route_order(base + __ldg(bias + e) + bonus);
+        p[i]              = route_rank_bits(rank);
+        top               = max(top, p[i]);
+    }
+
+    // Bit-bisect the 32 per-lane maxima down to the upper 20 bits of the routes-th largest.
+    std::uint32_t cut = 0u, among = 0xffffffffu;
+    int left = routes;
+#pragma unroll
+    for (int bit = 31; bit >= 12; --bit) {
+        const unsigned ones = among & __ballot_sync(0xffffffffu, ((top >> bit) & 1u) != 0u);
+        const int cnt       = __popc(ones);
+        if (cnt >= left) {
+            among = ones;
+            cut |= (1u << bit);
+        } else {
+            among &= ~ones;
+            left -= cnt;
+        }
+    }
+    cut = max(cut, 1u);
+
+    int own = 0;
+#pragma unroll
+    for (int i = 0; i < kItems; ++i) { own += (p[i] >= cut) ? 1 : 0; }
+    int end = own;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int prev = __shfl_up_sync(0xffffffffu, end, off);
+        if (lane >= off) { end += prev; }
+    }
+    const int passed = __shfl_sync(0xffffffffu, end, 31);
+
+    auto make_key = [&](int i) -> std::uint64_t {
+        return (static_cast<std::uint64_t>(p[i]) << 32) |
+               ~static_cast<std::uint32_t>(lane + 32 * i);
+    };
+
+    std::uint64_t* pool = s_pool[warp];
+    int* win_ids        = s_ids[warp];
+    if (passed >= routes && passed <= 32) {
+        int pos = end - own;
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            if (p[i] >= cut) { pool[pos++] = make_key(i); }
+        }
+        __syncwarp(0xffffffffu);
+        if (lane < passed) {
+            const std::uint64_t v = pool[lane];
+            int above             = 0;
+#pragma unroll 4
+            for (int j = 0; j < passed; ++j) { above += (pool[j] > v) ? 1 : 0; }
+            if (above < routes) { win_ids[above] = int(~static_cast<std::uint32_t>(v)); }
+        }
+    } else {
+#pragma unroll 1
+        for (int step = 0; step < routes; ++step) {
+            std::uint64_t mine = 0ull;
+#pragma unroll
+            for (int i = 0; i < kItems; ++i) {
+                if (p[i] != 0u) {
+                    const std::uint64_t k = make_key(i);
+                    if (k > mine) { mine = k; }
+                }
+            }
+            std::uint64_t v = mine;
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                const std::uint64_t o = route_shfl_u64(v, mask);
+                if (o > v) { v = o; }
+            }
+#pragma unroll
+            for (int i = 0; i < kItems; ++i) {
+                if (p[i] != 0u && make_key(i) == v) { p[i] = 0u; }
+            }
+            if (lane == 0) { win_ids[step] = int(~static_cast<std::uint32_t>(v)); }
+        }
+    }
+    __syncwarp(0xffffffffu);
+
+    const int raw_id = (lane < routes) ? win_ids[lane] : 0;
+    const float my_p = (lane < routes) ? sigmoid(__ldg(lrow + raw_id)) : 0.0f;
+    float sum        = 0.0f;
+    for (int k = 0; k < routes; ++k) { sum += __shfl_sync(0xffffffffu, my_p, k); }
+    if (lane < routes) {
+        const std::size_t out_idx = std::size_t(t) * routes + lane;
+        weights[out_idx]          = my_p * (3.16f / fmaxf(sum, FLT_MIN));
+        int id                    = id_map ? __ldg(id_map + raw_id) : raw_id;
+        ids[out_idx]              = id;
+        if (local_ids) {
+            local_ids[out_idx] = (id >= local_first && id < local_last) ? (id - local_first) : -1;
+        }
+    }
 }
 
 // Bias changes only the ranking: of the sigmoid of a logit (Nano) or of the logit (Flash). Break
@@ -1019,13 +1160,31 @@ void activate(B* x, int count, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+bool fast_router_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NINFER_MISTRAL5_FAST_ROUTER");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
 template <class G>
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, int routes,
            cudaStream_t stream, const ExpertRouteBias& held, int* local_ids, int local_first,
            int local_last, const int* id_map) {
-    route_kernel<G><<<n, experts, 0, stream>>>(logits, static_cast<const float*>(bias), ids,
-                                               weights, held, routes, local_ids, local_first,
-                                               local_last, id_map);
+    if (n <= 0) { return; }
+    constexpr int kWarpsPerBlock = 4;
+    if (fast_router_enabled() && (experts % 32 == 0) && routes > 0 && routes <= most_selected) {
+        const int blocks  = (n + kWarpsPerBlock - 1) / kWarpsPerBlock;
+        const int threads = (n < kWarpsPerBlock ? n : kWarpsPerBlock) * 32;
+        route_warp_kernel<G, kWarpsPerBlock><<<blocks, threads, 0, stream>>>(
+            logits, static_cast<const float*>(bias), ids, weights, held, n, routes, local_ids,
+            local_first, local_last, id_map);
+    } else {
+        route_kernel<G><<<n, experts, 0, stream>>>(logits, static_cast<const float*>(bias), ids,
+                                                   weights, held, routes, local_ids, local_first,
+                                                   local_last, id_map);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

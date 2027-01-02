@@ -82,6 +82,7 @@ void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int str
 bool linear_fp16_fits_single(int rows, int cols, int n, bool half_weights);
 void convert_activation_fp16(const B* x, int cols, int n, void* space, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
+bool fast_router_enabled();
 // The `routes` experts of each token (`selected` as trained, up to most_selected with
 // --experts-per-token) by score (Flash: by logit) and bias, weighted by their scores over the
 // chosen ones; `held` adds its bias to the score of each expert the device holds

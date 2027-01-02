@@ -997,18 +997,26 @@ inline bool try_launch_gdp_chunk_prefill(const Layer& l, Delta d, float* state, 
 // Single-Launch Fused GDP Decode (Conv K=4 + SiLU + Rank-3 Householder + Gated RMSNorm)
 // Ported from 1CatRT gdp_decode.cuh; supports DeltaBatch (1..16 seqs, 1..16 tok/seq),
 // optional Trail checkpoints (MTP / lookup verify), and multi-part V-row splitting.
-// SMEM = 13,444 B (~13.1 KiB), Block = 1024 threads, lmem == 0B.
+// Block = 512 threads (16 warps, 32 half-warps -> Volta sm_70 ceiling = 128 regs/thread,
+// STACK == 0, LOCAL == 0). SMEM = 13,440 B (FullHead) / 12,424 B (split).
 // ============================================================================
 
 inline constexpr int kDecDk       = 128;
 inline constexpr int kDecDv       = 64;
 inline constexpr int kDecRank     = 3;
 inline constexpr int kDecKeys     = kDecDk * (1 + kDecRank);            // 512
-inline constexpr int kDecChannels = kDecKeys + kDecRank * kDecDv;       // 704
+inline constexpr int kDecVMax     = kDecRank * kDecDv;                  // 192
+inline constexpr int kDecChannels = kDecKeys + kDecVMax;                // 704
 inline constexpr int kDecTokens   = 4;
-inline constexpr int kDecThreads  = 1024;
+inline constexpr int kDecThreads  = 512;
 inline constexpr int kDecStreams  = 32;
 inline constexpr int kDecMaxHeads = 256;
+
+static_assert(kDecThreads == kDecKeys, "Pass 1A maps one thread per Q/K channel");
+static_assert(kDecVMax + kDecTokens * kDecDv <= kDecThreads - 4 * kDecTokens,
+              "Pass 1B V-conv, gate, and factor thread ranges must be disjoint");
+static_assert(kDecThreads / 32 >= projection_tokens,
+              "Epilogue RMSNorm warps must cover projection_tokens in one pass");
 
 static __device__ std::uint32_t g_gdp_decode_rows_done[kDecStreams * kDecMaxHeads];
 
@@ -1042,101 +1050,88 @@ struct GdpDecodeParams {
 };
 
 // Grid: [G::heads, parts, batch.count].
-template <class G>
+// FullHead == true (parts == 1, rows == 64): each of the 32 half-warps owns 2 rows
+// (row and row + 32), reusing SMEM keys/queries across both rows and skipping the
+// cross-part atomic barrier.
+// FullHead == false (parts in {2, 4, 8}, rows in {32, 16, 8}): each active half-warp
+// owns 1 row (row < rows) and synchronizes via the graph-safe mod-64 counter.
+template <class G, bool FullHead>
 __global__ __launch_bounds__(kDecThreads, 1) void gdp_decode_kernel(const GdpDecodeParams p) {
     constexpr int heads = G::heads;
     constexpr int q_dim = heads * kDecDk;
     constexpr int k_dim = kDecRank * q_dim;
     constexpr int v_dim = kDecRank * heads * kDecDv;
+    constexpr int kHalfRowVec4Stride = 32 * (kDecDk / 4); // 1024 float4s = 32 rows of 128 floats
 
     __shared__ float s_key[kDecTokens][kDecKeys];
     __shared__ float s_val[kDecTokens][kDecRank][kDecDv];
     __shared__ float s_factors[kDecTokens][8];
     __shared__ float s_gate[kDecTokens][kDecDv];
-    __shared__ float s_out[kDecTokens][kDecDv];
-    __shared__ int s_last;
+    __shared__ float s_out[FullHead ? kDecTokens : 1][FullHead ? kDecDv : 1];
 
     const int tid       = static_cast<int>(threadIdx.x);
     const int lane      = tid & 31;
     const int warp      = tid >> 5;
     const int vh        = static_cast<int>(blockIdx.x);
-    const int part      = static_cast<int>(blockIdx.y);
+    const int part      = FullHead ? 0 : static_cast<int>(blockIdx.y);
     const int seq       = static_cast<int>(blockIdx.z);
-    const int rows      = 1 << p.row_shift;
-    const int parts     = static_cast<int>(gridDim.y);
-    const int first_row = part * rows;
-    const int channels  = kDecKeys + kDecRank * rows;
+    const int rows      = FullHead ? kDecDv : (1 << p.row_shift);
+    const int first_row = FullHead ? 0 : (part * rows);
 
     const int row_base = p.batch.first[seq];
     const int m        = p.batch.n[seq];
     if (m <= 0) { return; }
 
-    float* const seq_state = p.batch.state[seq];
-    B* const seq_conv      = p.batch.conv[seq];
-    const Trail tr         = p.batch.trail[seq];
-    B* const tr_conv =
-        tr.p ? reinterpret_cast<B*>(tr.p + state_values<G> * sizeof(float)) : nullptr;
-    const std::int64_t tr_b_stride = tr.p ? static_cast<std::int64_t>(tr.stride / sizeof(B)) : 0;
-    const bool alone               = (parts == 1 && m <= kDecTokens);
+    const Trail tr   = p.batch.trail[seq];
+    const bool alone = FullHead && (m <= kDecTokens);
 
-    // Preload conv weights for tid < channels.
-    const B* ch_x     = nullptr;
-    int ch_dim        = 0;
-    int ch_c          = 0;
-    int ch_conv_off   = 0;
-    float2 w01 = {0.f, 0.f}, w23 = {0.f, 0.f};
-    if (tid < channels) {
-        const B* w_base = nullptr;
-        if (tid < kDecDk) {
-            ch_x        = p.d.q;
-            w_base      = static_cast<const B*>(p.q_conv);
-            ch_dim      = q_dim;
-            ch_c        = vh * kDecDk + tid;
-            ch_conv_off = 0;
-        } else if (tid < kDecKeys) {
-            const int k_loc = tid - kDecDk;
-            const int r     = k_loc >> 7;
-            const int dk    = k_loc & 127;
-            ch_x            = p.d.k;
-            w_base          = static_cast<const B*>(p.k_conv);
-            ch_dim          = k_dim;
-            ch_c            = (vh * kDecRank + r) * kDecDk + dk;
-            ch_conv_off     = 3 * q_dim;
-        } else {
-            const int v_loc = tid - kDecKeys;
-            const int r     = v_loc >> p.row_shift;
-            const int vr    = first_row + (v_loc & (rows - 1));
-            ch_x            = p.d.v;
-            w_base          = static_cast<const B*>(p.v_conv);
-            ch_dim          = v_dim;
-            ch_c            = (vh * kDecRank + r) * kDecDv + vr;
-            ch_conv_off     = 3 * (q_dim + k_dim);
-        }
-        const uint2 w4 = __ldg(reinterpret_cast<const uint2*>(w_base) + ch_c);
-        w01            = pair_of(w4.x);
-        w23            = pair_of(w4.y);
-    }
-
-    // Half-warp owns one row of S[vh, first_row + row, 0..127].
+    // Half-warp owns one row (or two rows: row and row + 32 when FullHead) of S[vh, ..., 0..127].
     const int a   = lane & 15;
     const int row = warp * 2 + (lane >> 4);
     const std::int64_t state_off =
         (static_cast<std::int64_t>(vh) * kDecDv + first_row + row) * kDecDk + a * 4;
-    float* const mine = seq_state + state_off;
+    float* const mine = p.batch.state[seq] + state_off;
     float4 s0 = make_float4(0.f, 0.f, 0.f, 0.f), s1 = s0;
-    if (row < rows) {
+    float4 s2 = s0, s3 = s0;
+    if (FullHead || row < rows) {
         const float4* from = reinterpret_cast<const float4*>(mine);
         s0                 = __ldcs(from);
         s1                 = __ldcs(from + 16);
+        if constexpr (FullHead) {
+            s2 = __ldcs(from + kHalfRowVec4Stride);
+            s3 = __ldcs(from + kHalfRowVec4Stride + 16);
+        }
     }
-
-    const float neg_exp_a = -expf(get(p.a_log, vh));
-    const float dt_b      = get(p.dt, vh);
 
 #pragma unroll 1
     for (int at = 0; at < m; at += kDecTokens) {
-        const int tokens = min(kDecTokens, m - at);
-        if (tid < channels) {
+        const int tokens  = min(kDecTokens, m - at);
+        B* const seq_conv = p.batch.conv[seq];
+
+        // Pass 1A: Q (tid 0..127) and K (tid 128..511) causal K=4 conv -> s_key[t][tid].
+        {
+            const B* ch_x;
+            const B* w_base;
+            int ch_dim, ch_c, ch_conv_off;
+            if (tid < kDecDk) {
+                ch_x        = p.d.q;
+                w_base      = static_cast<const B*>(p.q_conv);
+                ch_dim      = q_dim;
+                ch_c        = vh * kDecDk + tid;
+                ch_conv_off = 0;
+            } else {
+                const int k_loc = tid - kDecDk;
+                const int r     = k_loc >> 7;
+                const int dk    = k_loc & 127;
+                ch_x            = p.d.k;
+                w_base          = static_cast<const B*>(p.k_conv);
+                ch_dim          = k_dim;
+                ch_c            = (vh * kDecRank + r) * kDecDk + dk;
+                ch_conv_off     = 3 * q_dim;
+            }
+            const uint2 w4   = __ldg(reinterpret_cast<const uint2*>(w_base) + ch_c);
+            const float2 w01 = pair_of(w4.x);
+            const float2 w23 = pair_of(w4.y);
             B u_b, v_b, w_b;
             if (at == 0) {
                 u_b = seq_conv[ch_conv_off + ch_c];
@@ -1147,30 +1142,88 @@ __global__ __launch_bounds__(kDecThreads, 1) void gdp_decode_kernel(const GdpDec
                 v_b = ch_x[static_cast<std::int64_t>(row_base + at - 2) * ch_dim + ch_c];
                 w_b = ch_x[static_cast<std::int64_t>(row_base + at - 1) * ch_dim + ch_c];
             }
-            float x0       = __bfloat162float(u_b);
-            float x1       = __bfloat162float(v_b);
-            float x2       = __bfloat162float(w_b);
-            const int v    = tid - kDecKeys;
-            float* to      = v < 0 ? &s_key[0][tid]
-                                   : &s_val[0][v >> p.row_shift][v & (rows - 1)];
-            const int next = v < 0 ? kDecKeys : kDecRank * kDecDv;
+            float x0  = __bfloat162float(u_b);
+            float x1  = __bfloat162float(v_b);
+            float x2  = __bfloat162float(w_b);
+            float* to = &s_key[0][tid];
 #pragma unroll 1
-            for (int t = 0; t < tokens; ++t, to += next) {
-                const B z_b    = ch_x[static_cast<std::int64_t>(row_base + at + t) * ch_dim + ch_c];
+            for (int t = 0; t < tokens; ++t, to += kDecKeys) {
+                const B z_b = ch_x[static_cast<std::int64_t>(row_base + at + t) * ch_dim + ch_c];
                 const float x3 = __bfloat162float(z_b);
                 const float acc =
                     fmaf(x0, w01.x, fmaf(x1, w01.y, fmaf(x2, w23.x, x3 * w23.y)));
                 *to = bf16_value(acc * sigmoid(acc));
                 x0 = x1; x1 = x2; x2 = x3;
                 u_b = v_b; v_b = w_b; w_b = z_b;
-                if (tr_conv && (at + t + 1 < m) && (tid >= kDecKeys || part == 0)) {
-                    B* dst              = tr_conv + static_cast<std::int64_t>(at + t) * tr_b_stride +
-                                          ch_conv_off;
+                if (tr.p && (at + t + 1 < m) && (FullHead || part == 0)) {
+                    B* dst =
+                        reinterpret_cast<B*>(tr.p + static_cast<std::size_t>(at + t) * tr.stride +
+                                             static_cast<std::size_t>(state_values<G>) *
+                                                 sizeof(float)) +
+                        ch_conv_off;
                     dst[ch_c]              = u_b;
                     dst[ch_c + ch_dim]     = v_b;
                     dst[ch_c + 2 * ch_dim] = w_b;
                 }
             }
+        }
+
+        // Pass 1B: Three disjoint thread ranges in [0, 512) run in parallel:
+        //   - [0, 3 * rows)            (max 0..191): V causal K=4 conv -> s_val[t][r][vr_loc]
+        //   - [192, 192 + tokens*rows) (max 192..447): SiLU gate -> s_gate[t][g]
+        //   - [496, 512)               (16 threads): decay & beta -> s_factors[t][0..3]
+        const int v_channels = kDecRank * rows;
+        if (tid < v_channels) {
+            const int r               = FullHead ? (tid >> 6) : (tid >> p.row_shift);
+            const int vr_loc          = tid & (rows - 1);
+            const int vr              = first_row + vr_loc;
+            const int ch_c            = (vh * kDecRank + r) * kDecDv + vr;
+            constexpr int ch_conv_off = 3 * (q_dim + k_dim);
+            const uint2 w4 =
+                __ldg(reinterpret_cast<const uint2*>(static_cast<const B*>(p.v_conv)) + ch_c);
+            const float2 w01 = pair_of(w4.x);
+            const float2 w23 = pair_of(w4.y);
+            B u_b, v_b, w_b;
+            if (at == 0) {
+                u_b = seq_conv[ch_conv_off + ch_c];
+                v_b = seq_conv[ch_conv_off + v_dim + ch_c];
+                w_b = seq_conv[ch_conv_off + 2 * v_dim + ch_c];
+            } else {
+                u_b = p.d.v[static_cast<std::int64_t>(row_base + at - 3) * v_dim + ch_c];
+                v_b = p.d.v[static_cast<std::int64_t>(row_base + at - 2) * v_dim + ch_c];
+                w_b = p.d.v[static_cast<std::int64_t>(row_base + at - 1) * v_dim + ch_c];
+            }
+            float x0  = __bfloat162float(u_b);
+            float x1  = __bfloat162float(v_b);
+            float x2  = __bfloat162float(w_b);
+            float* to = &s_val[0][r][vr_loc];
+#pragma unroll 1
+            for (int t = 0; t < tokens; ++t, to += kDecVMax) {
+                const B z_b = p.d.v[static_cast<std::int64_t>(row_base + at + t) * v_dim + ch_c];
+                const float x3 = __bfloat162float(z_b);
+                const float acc =
+                    fmaf(x0, w01.x, fmaf(x1, w01.y, fmaf(x2, w23.x, x3 * w23.y)));
+                *to = bf16_value(acc * sigmoid(acc));
+                x0 = x1; x1 = x2; x2 = x3;
+                u_b = v_b; v_b = w_b; w_b = z_b;
+                if (tr.p && (at + t + 1 < m)) {
+                    B* dst =
+                        reinterpret_cast<B*>(tr.p + static_cast<std::size_t>(at + t) * tr.stride +
+                                             static_cast<std::size_t>(state_values<G>) *
+                                                 sizeof(float)) +
+                        ch_conv_off;
+                    dst[ch_c]             = u_b;
+                    dst[ch_c + v_dim]     = v_b;
+                    dst[ch_c + 2 * v_dim] = w_b;
+                }
+            }
+        } else if (tid >= kDecVMax && tid - kDecVMax < tokens * rows) {
+            const int i = tid - kDecVMax;
+            const int t = FullHead ? (i >> 6) : (i >> p.row_shift);
+            const int g = i & (rows - 1);
+            const float zv =
+                get(p.d.gate, ((row_base + at + t) * heads + vh) * kDecDv + first_row + g);
+            s_gate[t][g] = zv * sigmoid(zv);
         } else if (tid >= kDecThreads - 4 * kDecTokens) {
             const int i = tid - (kDecThreads - 4 * kDecTokens);
             const int t = i >> 2, which = i & 3;
@@ -1178,22 +1231,17 @@ __global__ __launch_bounds__(kDecThreads, 1) void gdp_decode_kernel(const GdpDec
                 const int th = (row_base + at + t) * heads + vh;
                 float val_f;
                 if (which == 0) {
-                    const float x  = get(p.d.decay, th) + dt_b;
-                    float g        = neg_exp_a * (x > 20.f ? x : log1pf(expf(x)));
+                    const float neg_exp_a = -expf(get(p.a_log, vh));
+                    const float dt_b      = get(p.dt, vh);
+                    const float x         = get(p.d.decay, th) + dt_b;
+                    float g               = neg_exp_a * (x > 20.f ? x : log1pf(expf(x)));
                     if constexpr (G::decay_floor != 0.f) { g = fmaxf(g, G::decay_floor); }
-                    val_f          = expf(g);
+                    val_f                 = expf(g);
                 } else {
                     val_f = sigmoid(get(p.d.beta, th * kDecRank + which - 1));
                 }
                 s_factors[t][which] = val_f;
             }
-        } else if (tid - channels < tokens * rows) {
-            const int i = tid - channels;
-            const int t = i >> p.row_shift;
-            const int g = i & (rows - 1);
-            const float zv =
-                get(p.d.gate, ((row_base + at + t) * heads + vh) * kDecDv + first_row + g);
-            s_gate[t][g] = zv * sigmoid(zv);
         }
         __syncthreads();
 
@@ -1211,12 +1259,16 @@ __global__ __launch_bounds__(kDecThreads, 1) void gdp_decode_kernel(const GdpDec
         }
         __syncthreads();
 
-        if (warp * 2 < rows) {
+        if (FullHead || warp * 2 < rows) {
 #pragma unroll 1
             for (int t = 0; t < tokens; ++t) {
                 const float decay = s_factors[t][0];
                 s0                = gdp_dec_scale(decay, s0);
                 s1                = gdp_dec_scale(decay, s1);
+                if constexpr (FullHead) {
+                    s2 = gdp_dec_scale(decay, s2);
+                    s3 = gdp_dec_scale(decay, s3);
+                }
 #pragma unroll 1
                 for (int r = 0; r < kDecRank; ++r) {
                     const float4* k =
@@ -1230,15 +1282,41 @@ __global__ __launch_bounds__(kDecThreads, 1) void gdp_decode_kernel(const GdpDec
                     const float delta = beta * (v_val - dot * inv) * inv;
                     s0                = gdp_dec_add(delta, k0, s0);
                     s1                = gdp_dec_add(delta, k1, s1);
+                    if constexpr (FullHead) {
+                        const float v_val1 = s_val[t][r][row + 32];
+                        const float dot1 =
+                            gdp_dec_sum16(gdp_dec_dot4(s2, k0) + gdp_dec_dot4(s3, k1));
+                        const float delta1 = beta * (v_val1 - dot1 * inv) * inv;
+                        s2                 = gdp_dec_add(delta1, k0, s2);
+                        s3                 = gdp_dec_add(delta1, k1, s3);
+                    }
                 }
-                const float4* q = reinterpret_cast<const float4*>(&s_key[t][0]) + a;
-                const float4 q0 = q[0], q1 = q[16];
+                const float4* q   = reinterpret_cast<const float4*>(&s_key[t][0]) + a;
+                const float4 q0   = q[0], q1 = q[16];
+                const float q_inv = s_factors[t][7];
                 const float o_raw =
-                    gdp_dec_sum16(gdp_dec_dot4(s0, q0) + gdp_dec_dot4(s1, q1)) * s_factors[t][7];
+                    gdp_dec_sum16(gdp_dec_dot4(s0, q0) + gdp_dec_dot4(s1, q1)) * q_inv;
                 const float o = bf16_value(o_raw) * s_gate[t][row];
+                float o1      = 0.f;
+                if constexpr (FullHead) {
+                    const float o_raw1 =
+                        gdp_dec_sum16(gdp_dec_dot4(s2, q0) + gdp_dec_dot4(s3, q1)) * q_inv;
+                    o1 = bf16_value(o_raw1) * s_gate[t][row + 32];
+                }
                 if (a == 0) {
-                    if (alone) {
-                        s_out[t][row] = o;
+                    if constexpr (FullHead) {
+                        if (alone) {
+                            s_out[t][row]      = o;
+                            s_out[t][row + 32] = o1;
+                        } else {
+                            float* g_dst = p.gated +
+                                           (static_cast<std::int64_t>(row_base + at + t) * heads +
+                                            vh) *
+                                               kDecDv +
+                                           row;
+                            __stcg(g_dst, o);
+                            __stcg(g_dst + 32, o1);
+                        }
                     } else {
                         __stcg(p.gated +
                                    (static_cast<std::int64_t>(row_base + at + t) * heads + vh) *
@@ -1254,20 +1332,29 @@ __global__ __launch_bounds__(kDecThreads, 1) void gdp_decode_kernel(const GdpDec
                         state_off);
                     __stcs(dst, s0);
                     __stcs(dst + 16, s1);
+                    if constexpr (FullHead) {
+                        __stcs(dst + kHalfRowVec4Stride, s2);
+                        __stcs(dst + kHalfRowVec4Stride + 16, s3);
+                    }
                 }
                 if (at + t == m - 1) {
                     float4* dst = reinterpret_cast<float4*>(mine);
                     __stcs(dst, s0);
                     __stcs(dst + 16, s1);
+                    if constexpr (FullHead) {
+                        __stcs(dst + kHalfRowVec4Stride, s2);
+                        __stcs(dst + kHalfRowVec4Stride + 16, s3);
+                    }
                 }
             }
         }
         if (at + kDecTokens < m) { __syncthreads(); }
     }
 
-    if (!alone && a == 0 && row < rows) { __threadfence(); }
+    if (!alone && a == 0 && (FullHead || row < rows)) { __threadfence(); }
     __syncthreads();
-    if (parts > 1) {
+    if constexpr (!FullHead) {
+        __shared__ int s_last;
         if (tid == 0) {
             const std::uint32_t done = atomicAdd(
                 g_gdp_decode_rows_done + p.counters + seq * heads + vh,
@@ -1276,17 +1363,26 @@ __global__ __launch_bounds__(kDecThreads, 1) void gdp_decode_kernel(const GdpDec
         }
         __syncthreads();
         if (!s_last) { return; }
+        __threadfence();
     }
-    if (!alone) { __threadfence(); }
 
 #pragma unroll 1
     for (int tok = warp; tok < m; tok += kDecThreads / 32) {
-        const float2 x =
-            alone ? *reinterpret_cast<const float2*>(&s_out[tok][lane * 2])
-                  : __ldcg(reinterpret_cast<const float2*>(
-                               p.gated +
-                               (static_cast<std::int64_t>(row_base + tok) * heads + vh) * kDecDv) +
-                           lane);
+        float2 x;
+        if constexpr (FullHead) {
+            x = alone
+                    ? *reinterpret_cast<const float2*>(&s_out[tok][lane * 2])
+                    : __ldcg(reinterpret_cast<const float2*>(
+                                 p.gated +
+                                 (static_cast<std::int64_t>(row_base + tok) * heads + vh) *
+                                     kDecDv) +
+                             lane);
+        } else {
+            x = __ldcg(reinterpret_cast<const float2*>(
+                           p.gated +
+                           (static_cast<std::int64_t>(row_base + tok) * heads + vh) * kDecDv) +
+                       lane);
+        }
         const std::uint32_t wb = __ldg(
             reinterpret_cast<const std::uint32_t*>(static_cast<const B*>(p.o_norm) + vh * kDecDv) +
             lane);
@@ -1298,36 +1394,38 @@ __global__ __launch_bounds__(kDecThreads, 1) void gdp_decode_kernel(const GdpDec
             pack((x.x * inv) * w.x, (x.y * inv) * w.y);
     }
 
-    // Surviving last part (or sole part when parts == 1) updates all 704 conv history channels.
-    if (tid < kDecChannels) {
+    // Surviving last part (or sole part when FullHead) updates all 704 conv history channels.
+    B* const seq_conv = p.batch.conv[seq];
+#pragma unroll 1
+    for (int c = tid; c < kDecChannels; c += kDecThreads) {
         const B* fx;
         int fdim, fc, foff;
-        if (tid < kDecDk) {
+        if (c < kDecDk) {
             fx   = p.d.q;
             fdim = q_dim;
-            fc   = vh * kDecDk + tid;
+            fc   = vh * kDecDk + c;
             foff = 0;
-        } else if (tid < kDecKeys) {
-            const int kl = tid - kDecDk;
+        } else if (c < kDecKeys) {
+            const int kl = c - kDecDk;
             fx           = p.d.k;
             fdim         = k_dim;
             fc           = (vh * kDecRank + (kl >> 7)) * kDecDk + (kl & 127);
             foff         = 3 * q_dim;
         } else {
-            const int vl = tid - kDecKeys;
+            const int vl = c - kDecKeys;
             fx           = p.d.v;
             fdim         = v_dim;
             fc           = (vh * kDecRank + (vl >> 6)) * kDecDv + (vl & 63);
             foff         = 3 * (q_dim + k_dim);
         }
-        B* present = seq_conv + foff;
+        B* present      = seq_conv + foff;
         const auto pick = [&](int tok) -> B {
             return tok < 0 ? present[(3 + tok) * fdim + fc]
                            : fx[static_cast<std::int64_t>(row_base + tok) * fdim + fc];
         };
-        const B h0          = pick(m - 3);
-        const B h1          = pick(m - 2);
-        const B h2          = pick(m - 1);
+        const B h0             = pick(m - 3);
+        const B h1             = pick(m - 2);
+        const B h2             = pick(m - 1);
         present[fc]            = h0;
         present[fc + fdim]     = h1;
         present[fc + 2 * fdim] = h2;
@@ -1412,9 +1510,13 @@ inline bool try_launch_gdp_decode(const Layer& l, Delta d, const DeltaBatch& bat
     params.row_shift = parts == 8 ? 3 : (parts == 4 ? 4 : (parts == 2 ? 5 : 6));
     params.counters  = counters;
 
-    gdp_decode_kernel<G><<<dim3(static_cast<unsigned>(G::heads), static_cast<unsigned>(parts),
-                                static_cast<unsigned>(batch.count)),
-                           kDecThreads, 0, stream>>>(params);
+    const dim3 grid(static_cast<unsigned>(G::heads), static_cast<unsigned>(parts),
+                    static_cast<unsigned>(batch.count));
+    if (parts == 1) {
+        gdp_decode_kernel<G, true><<<grid, kDecThreads, 0, stream>>>(params);
+    } else {
+        gdp_decode_kernel<G, false><<<grid, kDecThreads, 0, stream>>>(params);
+    }
     return true;
 }
 

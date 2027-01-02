@@ -18,12 +18,12 @@
 
 ```text
 ThinkStation P520 · Xeon W-2235 (AVX-512/VNNI host: CPU experts + host KV cache)
-├─ cuda:1  Tesla V100S-PCIE-32GB ─┐
-└─ cuda:0  Tesla V100-PCIE-32GB  ─┴─ PCIe P2P (no NVLink), --tensor-split 47,53
+├─ cuda:1  Tesla V100S-PCIE-32GB (1107 MHz HBM2 stock)     ─┐
+└─ cuda:0  Tesla V100-PCIE-32GB  (1053 MHz HBM2 OC, +20%)  ─┴─ PCIe P2P (no NVLink), --tensor-split 47,53
         │
         └─ ninfer-serve :8096 — NemoChonk-Nano-95B-A7B-Preview (MXFP4, .ninfer v4)
-             1M ctx · fp8 KV (K8 floor) · host experts, 48 GiB host cache
-             MTP-3 + lookup-15 drafting · GPU vision (overlay) · c=1..4
+             1M ctx · fp8 KV (K8 floor) · host experts (on-load QPN w1 + ColumnTiles w2), 48 GiB host cache
+             MTP-3 + lookup-15 drafting (marginal-gated DynamicBorrow) · GPU vision (overlay) · c=1..4
 ```
 
 All benchmark numbers for this recipe are collected in
@@ -40,7 +40,7 @@ experts directly, and spilled KV lives in a large host L2 cache:
 | Host RAM use | Size / notes |
 |---|---|
 | L2 host KV/context cache (shared pages, 4 slots; idle-slot spill target) | **48 GiB** (`--host-cache-mib 49152`) |
-| Host-resident experts + embeddings, read from the 56.9 GiB `.ninfer` artifact (bandwidth-balanced 54.4% / 45.6% split across ranks) | bulk of the remaining process footprint |
+| Host-resident experts + embeddings, read from the 56.9 GiB `.ninfer` artifact (bandwidth-balanced ~49% / 51% split across ranks at 1053/1107 MHz HBM2, repacked on-load in ~4.9 s to `w1` QPN + `w2` ColumnTiles) | bulk of the remaining process footprint |
 | Pinned vision encoder blocks (streamed 208 MiB window) + media caches | ~3 GiB pinned + 1 GiB cache / 2 GiB live |
 | OS, page cache, headroom | ~20 GiB available observed alongside the live server |
 
@@ -51,6 +51,7 @@ benchmark on the target host.
 ```bash
 export NINFER_MISTRAL5_TP_PREFILL_BF16=1
 export NINFER_TRACE_JSONL=./ninfer-trace.jsonl
+export NINFER_TRACE_STEPS_JSONL=./ninfer-trace-steps.jsonl
 
 ./build-sm70/apps/ninfer-serve \
   /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
@@ -61,7 +62,7 @@ export NINFER_TRACE_JSONL=./ninfer-trace.jsonl
   --spec mtp --draft-tokens 3 --adaptive-mtp \
   --lookup-ngram 6 --lookup-draft-tokens 15 \
   --max-concurrency 4 --max-context 1048576 --prefill-chunk 4096 \
-  --decode-rounds-per-prefill 16 --prefill-stall-budget-ms 650 \
+  --decode-rounds-per-prefill 16 --prefill-stall-budget-ms 700 \
   --reasoning-loop conclude \
   --vision --vision-residency overlay \
   --host-cache-mib 49152 --host-cache-sharing --auto-prefix-grid
@@ -80,17 +81,19 @@ host experts and full 1M context are mandatory (no short-context
 > heavily power-sensitive; do not compare against uncapped/250 W runs without
 > stating the cap. Synthetic/quality rows carry their measurement checkpoint.
 
-### Throughput
+### Throughput (Stage 2 + V100 `1053 MHz` HBM2 OC + Stage 3A/3B Waves 1–4)
 
-| Probe | Result (200 W/GPU) |
+| Probe | Result (200 W/GPU, Wave 4) |
 |---|---|
-| 2K decode, `c=1` (pure / wall) | **157.6 / 155.9 tok/s** |
-| 2K decode, `c=2` (pure / wall) | **238.5 / 234.6 tok/s** |
-| 2K decode, `c=3` (pure / wall) | **278.6 / 272.5 tok/s** |
-| 2K decode, `c=4` (pure / wall) | **327.8 / 321.6 tok/s** |
-| Cold prefill, 16K / 64K / 128K / 256K (`d20096487`) | **3,792 / 3,677 / 3,562 / 3,490 tok/s** |
+| Classical single-stream decode (`512` out): `code` / `prose` | **239.2–245.5 / 165.9 tok/s** (up from 182.9 / 144.9 pre-Wave) |
+| Cold prefill, 16K / 64K / 128K / 256K (pp) | **3,994 / 3,805 / 3,744 / 3,618 tok/s** |
+| Cold prefill, 16K / 64K / 128K / 256K (`64`-tok decode) | **240.1 / 224.8 / 243.2 / 207.4 tok/s** |
+| S4a concurrent prefill + decode (`D=2` / `D=3`, 64K cold) | **2,836 pp / 59.6 agg (575 ms max gap)** \| **2,593–2,669 pp / 86.9 agg (65 ms p95 gap)** |
+| S4b multi-prefill burst (`D=2`, 64K cold + 32K warm 98.2% cached) | **2,736 cold pp / 0.77–0.85 s cached TTFT / 59.7 agg** |
+| High-KV `c=4` multi-session replay (~600K KV, 5 sessions) | **53.7–54.6 tok/s worst-slot `t1` p10** (+28–30% vs 41.9 legacy), **215.8–216.2 s** total wall (-19 s), **1,660 pp / 164.1 tg** L2 restore (`s2_t2`) |
+| Historical 2K decode ladder, `c=1..4` (`123e1b240`, pre-OC/Stage 3) | `155.9 / 234.6 / 272.5 / 321.6 tok/s` wall |
 
-### Live telemetry — combined `123e1b240` (3,385 requests, 200 W)
+### Live telemetry — historical pre-Stage-2/3 baseline (`123e1b240`, 3,385 requests, 200 W)
 
 Passive JSONL across two launches — 2026-12-28 03:00–13:55 UTC (1,326) and
 2026-12-28 23:23–2026-12-29 07:18 UTC (2,059). Mixed real sessions, cache hits,
@@ -138,41 +141,43 @@ tokens and one active prefill. Isolated zero-decoder cold prefill reference:
 | Gate | Result |
 |---|---|
 | Upstream `perplexity-1m --quick` (`4096/2048`, 258,738 scored tokens, `fp8` KV) | **PASS — `4.360672`** vs upstream `4.361330` (RTX 5090) / `4.361083` (RTX 3090) — 1:1 parity (`d20096487`) |
-| Dual-path perplexity (decode / prefill) | **PASS** — `217.443519` (`@500.3 tok/s`) / `5.115857` (`@1,303.4 tok/s`) (`d20096487`; `a3dc42aa6` `217.449202` / `5.110144`) |
-| 3-point needle (32K/128K/240K @ 50%) | **3/3 FOUND** — `3,651 / 3,420 / 3,230 tok/s` prefill, `155 / 144 / 136 tok/s` decode (`d20096487`) |
+| Dual-path perplexity (decode `ctx=16` / prefill `ctx=2048`, Wave 4) | **PASS** — `216.329414` (`mean_nll 5.376802`, **`@587.4 tok/s`**, +17.2% vs 501.2) / `5.112534` (**`@1,783–1,816 tok/s`**, +39.4% vs 1,303) |
+| 3-point needle (32K/128K/240K @ 50%, Wave 3/4) | **3/3 FOUND** — `3,837 / 3,630 / 3,400 tok/s` prefill, `171.6 / 148.9–172.0 / 152.5–171.3 tok/s` decode (`+25.9%` at 291K vs pre-Wave `136.1`) |
+| Static `sm_70` register/stack spill gate (`./tools/check_sm70_spills.sh`) | **PASS — `0 spills across 127/127 hot Mistral 5 sm_70 kernels`** (`STACK:0 LOCAL:0`) |
 | S3 OpenCode replay, `res=2` | **`together_graphs` 100.0%** (38,145/38,145, `7a37d9178`); `#1453` A/B: `58/59` vs `33/34`, decode median `+33.9%`, c=4 `+36%` (`123e1b240`) |
 
 ## How this fork differs from upstream — in brief
 
 - **Scope:** production `sm_70` build dedicated to Mistral 5 Nano (MXFP4); the 7
   non-Mistral standalone families are culled from the build/`SequenceCore` path.
-- **Volta TC projections (`project_tc_sm70`):** tensor-core projection kernel for
-  `n=5..16` in BF16_C12/MXFP8/BF16, with activation-only FP16 saturation.
-- **Volta MoE decode (`narrow_kernel`):** BF16_C12/MXFP8 fused straight to FP16
-  (no HBM round-trip), XOR-swizzled SMEM, `__ldcs` streaming weights, and the
-  Wave 2-1 compacted multi-token `HMMA.884` decode path.
-- **Prefill:** predecoded slabs, shared `x16` conversion, fused **clamped**
-  `relu2` epilogue, local MoE tile sizing, copy-engine DMA overlap, and BF16
-  tensor-parallel prefill (`NINFER_MISTRAL5_TP_PREFILL_BF16=1`).
-- **Dual-GPU data movement:** fused TP=2 FFN with local-combine MoE over a
-  1-hop tagged P2P ring, fused `p2p_ring2_allreduce_connect` overlapping the
-  PCIe round-trip with residual loads, and direct P2P push (10× less MoE P2P).
-- **Host experts on the CPU path:** Rank-0 AVX-512 VNNI `CpuExperts` +
-  `ExpertSplit` in dual-GPU expert parallelism, bandwidth-balanced placement
-  (54.4%/45.6% by measured heat), fused route `id_map`, elastic expert-cache
-  auto-refill, and idle-slot KV spill into the 48 GiB host L2 cache.
-- **No `res=2` cliff:** residency-keyed CUDA graphs for all four caches plus
-  `res=2` async MoE, and 2.28 GiB of dead VRAM reclaimed (peer banks = 0, lazy
-  vision scratch) — a pooled 3.81M-token `fp8` KV space that stays graph-resident.
-- **Drafting/MTP:** batched `c=1..4` MTP with distributed two-half draft argmax,
-  batched `advance_draft_batch` overlapped with Rank-1 `lm_head`, async MTP MoE.
-- **Scheduling:** prefill pacing (35% decode / 65% prefill duty share,
-  `--prefill-stall-budget-ms`), cache-aware fast-lane admission, 10 s
-  progress-based multi-prefill fairness, and `--reasoning-loop conclude`.
-- **Observability:** always-on bounded JSONL trace (`NINFER_TRACE_JSONL`, 50 MiB × 4
-  rotation) and `together_graphs` hit-rate instrumentation.
-- **Process:** no upstream rebases — selective cherry-picks only, and every kept
-  change re-runs the dual-path perplexity, needle, and ECC/thermal gates.
+- **Hybrid on-load MXFP4 repack (`w1 → QPN` + `w2 → ColumnTiles`):** 12-thread
+  in-place host repack at load (~4.9 s total, `-7 MiB` net VRAM, opt-outs
+  `NINFER_MISTRAL5_QPN_W1=0` / `NINFER_MISTRAL5_TILED_W2=0`), paired with pure
+  Cascade Lake AVX-512F CPU fallback kernels (`cpu_rows_qpn_avx512`,
+  `cpu_tiles_avx512` — zero `AVX512_VBMI`).
+- **Volta `sm_70` MoE kernels (Waves 1–4, `STACK:0`):**
+  - Decode `w1` `narrow_qpn_w1_sm70_kernel` (`BN=64, kSplit=2`, `REG:72 STACK:0`, 7 CTAs/SM) and `w2` `narrow_tiled_sm70_kernel` (`REG:72–77 STACK:0`).
+  - Prefill `w1` `volta_qpn_pf_bm128_w1_kernel` (`BM=128` `HMMA.884` with `b1f678f` tall-tile barrier fix, `REG:128 STACK:0`) and `w2` `volta_tiled_kernel` (`e2m1_f16_x2m14_hi` bitwise FP16 widening + `__byte_perm` transpose, `REG:121 STACK:0`, 4 CTAs/SM).
+  - 1-warp zero-barrier `route_warp_kernel` + `__match_any_sync` zero-atomic `compact_narrow_warp_kernel` (`NINFER_MISTRAL5_FAST_ROUTER=0` opt-out).
+- **Volta `sm_70` Gated Delta Product (GDP) kernels (`gdp_sm70.cuh`):**
+  - Chunkwise parallel WY `HMMA.884` GDP prefill (`gdp_chunk_wy_prep_kernel` `REG:84 STACK:0` + `gdp_chunk_recurrent_kernel` `REG:111 STACK:0`, `0 B` Rank-0 VRAM overhead, `NINFER_MISTRAL5_GDP_WY=0` opt-out).
+  - Single-launch fused graph-safe GDP decode (`gdp_decode_kernel<G, FullHead>` at `512t`/CTA, `REG:76–80 STACK:0`, `delta_tp` V-row splitting, `NINFER_MISTRAL5_GDP_FUSED=0` opt-out).
+- **Volta `sm_70` Attention & Projections:**
+  - `hmma_attention()` enabled for all `n >= 1` on `KvForm::Exact`, `index_hmma_kernel<G, 8>` (4-warp 16-key split for `m <= 8`), 4-pass warp-aggregated MSB radix `select_kernel` (`STACK:0`), and `index_rows()` clamp `128→16` (`-264 MiB` Rank-0 workspace = `+82 r0_c` slots).
+  - `project_tc_sm70_form_kernel` (`N=8` `REG:111–120 STACK:0`, `select_part<kRows>`, `#pragma unroll 4`, `__ldcs` streaming loads).
+- **Dual-GPU data movement & host experts:** fused TP=2 FFN with local-combine
+  MoE over 1-hop tagged P2P ring, `p2p_ring2_allreduce_connect`, direct P2P push,
+  bank-lending thrash fix (reclaim all lent banks), bandwidth-balanced placement,
+  elastic expert-cache auto-refill, and idle-slot KV spill into 48 GiB host L2.
+- **Preset #2 Concurrency Scheduler (`alpsim_policy.h`):** `EvictionAdaptive` R4
+  prefill pacing (`--prefill-stall-budget-ms 700`, `0.35` decode duty share,
+  `768..2048` chunk bounds, `8 s` idle KV spill), `ThreeLaneLpm` SRPT + 10 s
+  starvation guard, marginal-gated `DynamicBorrow` draft allocation, plus
+  `NINFER_POLICY_LEGACY=1` A/B toggle and upstream `#1822` / `#1831`.
+- **Observability & Hygiene:** always-on bounded JSONL request + per-step traces
+  (`NINFER_TRACE_JSONL`, `NINFER_TRACE_STEPS_JSONL` with `restore_ms` & `dec_b_ms`),
+  permanent `./tools/check_sm70_spills.sh` static `cuobjdump` spill gate, and
+  mandatory dual-path PPL + 3-point needle + ECC/thermal gates.
 
 ## Build (`sm_70`, CUDA 12.8.93 only)
 
@@ -203,24 +208,26 @@ cmake --build build-sm70 --parallel 6 \
   --target ninfer ninfer-serve ninfer-perplexity ninfer-calibrate
 
 ./build-sm70/apps/ninfer-serve --version   # expect: (nvcc 12.8.93, 70)
+./tools/check_sm70_spills.sh build-sm70/apps/ninfer-serve   # expect: 0 spills across 127 hot kernels
 build-sm70/apps/ninfer-calibrate --device 0   # both GPUs idle, nothing serving
 build-sm70/apps/ninfer-calibrate --device 1
 ```
 
 Requirements: 2× V100/V100S 32 GB with working PCIe P2P, ~128 GB RAM (host
 experts/KV live there), CMake 3.28+, Ninja, GCC/G++, Meson, NASM, zlib/zstd.
-Code checkpoint `123e1b240` (82 commits over upstream merge-base `474a055`, incl. 2026-12-28 selective upstream cherry-picks through `2026-12-27.20` and `#1452/#1453/#1441`);
-the model artifact (56.9 GiB `.ninfer`, SHA-256 `338618b4…f4792`) is not in this repo.
+Code checkpoint: **Stage 3B Wave 4** (2027-01-02, 90 commits over upstream
+merge-base `474a055`); the model artifact (56.9 GiB `.ninfer`, SHA-256
+`338618b4…f4792`) is not in this repo.
 
 ## Licensing
 
-All of this fork's own changes are released under **Apache-2.0** — the most open
-license that remains permissible across the whole tree: upstream NInfer-all is
-Apache-2.0, and Apache-2.0 is compatible with the MIT/BSD-style direct
-implementations this fork incorporates. Bundled `third_party/` components keep
-their own licenses (`third_party/*/LICENSE*`); where a component carries
-stricter terms, that component's license governs that component. Full upstream
-terms: [LICENSE](LICENSE).
+Upstream NInfer-all and this fork's original changes are licensed under
+**Apache-2.0** ([LICENSE](LICENSE)). Select Volta `sm_70` CUDA kernel files
+ported/adapted from `1CatAI/1CatRT` (`src/models/mistral5/experts_qpn_sm70.cuh`,
+`src/models/mistral5/gdp_sm70.cuh`, and attributed sections in `experts.cu`,
+`kernels.cu`, and `projection.cu`) retain their **`LicenseRef-MITNC-1.0`**
+attribution headers. Bundled `third_party/` components keep their own licenses
+(`third_party/*/LICENSE*`).
 
 ---
 
