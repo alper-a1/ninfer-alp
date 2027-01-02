@@ -17,11 +17,12 @@ struct StoredBank {
     QType format{};
     std::uint64_t first_row = 0, row_bytes = 0;
     std::uint64_t scale_offset = 0, scale_row_bytes = 0; // MXFP8
+    bool tiles = false;                                  // QuantLayout::ColumnTiles
 };
 
 StoredBank stored_bank(const artifact::Reader& reader,
                        const artifact::ParameterReference& reference, std::uint64_t rows,
-                       std::uint64_t k, bool native_rows) {
+                       std::uint64_t k, bool native_rows, std::uint64_t tiled_expert_rows = 0) {
     const auto& parts = reference.binding.parts;
     if (parts.size() != 1) {
         throw artifact::ArtifactError(reference.name + ": expert bank must be one stored region");
@@ -54,6 +55,13 @@ StoredBank stored_bank(const artifact::Reader& reader,
             throw artifact::ArtifactError(reference.name + ": partial stored quantization block");
         }
         out.row_bytes = k / block.elements * block.bytes;
+        // tiled_expert_rows: an expert's rows where the family reads them in column tiles.
+        out.tiles = geometry.layout == QuantLayout::ColumnTiles;
+        if (out.tiles && (tiled_expert_rows == 0 || out.first_row % kColumnTileRows != 0 ||
+                          tiled_expert_rows % kColumnTileRows != 0)) {
+            throw artifact::ArtifactError(reference.name +
+                                          ": these experts are not read in column tiles");
+        }
     }
     reader.validate_object(part.object);
     return out;
@@ -71,7 +79,8 @@ StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
                                                shape.experts * gate_up_rows, shape.input,
                                                shape.native_rows);
         const StoredBank down = stored_bank(reader, down_reference, shape.experts * down_rows,
-                                            shape.width, shape.native_rows);
+                                            shape.width, shape.native_rows,
+                                            shape.down_tiles ? down_rows : 0);
         const bool mxfp8 = gate_up.format == QType::MXFP8;
         if (mxfp8 != (down.format == QType::MXFP8)) {
             throw artifact::ArtifactError(gate_up_reference.name +
@@ -96,7 +105,8 @@ StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
                 experts.back().push_back(scales(down, e, down_rows));
             }
         }
-        banks_.push_back({gate_up.format, down.format, gate_up.row_bytes, down.row_bytes, {}});
+        banks_.push_back(
+            {gate_up.format, down.format, gate_up.row_bytes, down.row_bytes, down.tiles, {}});
     }
 }
 
@@ -108,8 +118,9 @@ StoredExpertBanks::resolve(const artifact::Reader& reader,
         const bool mxfp8  = bank.gate_up_type == QType::MXFP8;
         for (const ExpertPieces& expert : pieces_[layer]) {
             auto& blobs = bank.delivery.experts.emplace_back();
-            for (const auto& piece : expert) {
-                blobs.push_back(stored_expert_blob(reader, backing, piece, mxfp8 ? 0 : kRowTail));
+            for (std::size_t b = 0; b < expert.size(); ++b) {
+                const std::uint64_t tail = (mxfp8 || (b == 1 && bank.down_tiles)) ? 0 : kRowTail;
+                blobs.push_back(stored_expert_blob(reader, backing, expert[b], tail));
             }
         }
         // The executors' expert tables: gate rows, up rows, the [gate; up] parent and down rows,

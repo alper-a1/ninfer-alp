@@ -509,7 +509,7 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
         if (!ops::gguf_cpu_backend_available(backend)) { continue; }
         for (unsigned threads : {1U, 5U}) {
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(G::latent, G::width, routes, backend);
+            CpuExperts cpu(G::latent, G::width, routes, false, backend);
             std::vector<B> out(rows.host.size());
             const auto done = cpu.compute({0, used, blobs, ids.host,
                                            reinterpret_cast<const std::byte*>(x.host.data()),

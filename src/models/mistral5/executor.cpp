@@ -970,7 +970,7 @@ struct Core {
             // Under expert parallelism Rank 0 still uses CPU experts for its misses (peer.cpu = {}).
             if (dma_share < 1) {
                 const int most              = kernels::grouped_pairs / routes;
-                cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes);
+                cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes, m.tiled);
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
                 transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);

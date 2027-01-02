@@ -390,21 +390,30 @@ __global__ void __launch_bounds__(128)
 // row of each four heads in registers, all 128 dimensions (PTX layouts: A row (lane % 4) + 4 h and
 // B column (lane % 4) + 4 h with k 0..3, accumulator i at row (lane & 1) + (i & 2) + 4 h, column
 // (i & 4) + (lane & 2) + (i & 1), h = lane / 16). The heads' weighted sum leaves the quad pairs in
-// two exchanges, each of which keeps half of a lane's keys.
-template <class G>
+// two exchanges, each of which keeps half of a lane's keys. When kTokens == 8, all four warps share
+// the same eight tokens and split the 64 keys 4-ways (16 keys/warp), halving accumulator/weighted
+// register arrays and merging adjacent warps' 16-key maxima into 32-key most[] entries via a
+// double-buffered shared array without extra barriers in the hot loop.
+template <class G, int kTokens = kIndexTokens>
 __global__ void __launch_bounds__(128)
     index_hmma_kernel(Attention a, const void* __restrict__ cache, const int* position, int first,
                       int rows, int keys_end, int stride) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     constexpr int H = G::index_heads, P = H / 4; // passes of four heads
+    constexpr int kKeyBlocks = kTokens == 8 ? 2 : 4;
     static_assert(H % 4 == 0);
+    static_assert(kTokens == 8 || kTokens == 16);
     __shared__ __align__(16) __half ks[2][kIndexKeys][kIndexPitch];
     __shared__ float column[2][kIndexKeys];
-    __shared__ int factors[kIndexTokens][H];
+    __shared__ int factors[kTokens][H];
+    __shared__ unsigned wmax[2][4][kTokens == 8 ? 8 : 1];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int wm = warp & 1, wn = warp >> 1, qp = lane >> 2 & 3, hl = lane >> 4;
-    const int t0     = first + int(blockIdx.y) * kIndexTokens;
-    const int tokens = min(kIndexTokens, rows - int(blockIdx.y) * kIndexTokens);
+    const int wm = kTokens == 8 ? 0 : (warp & 1);
+    const int wn = kTokens == 8 ? warp : (warp >> 1);
+    const int key_base = kTokens == 8 ? (16 * warp) : (32 * wn);
+    const int qp = lane >> 2 & 3, hl = lane >> 4;
+    const int t0     = first + int(blockIdx.y) * kTokens;
+    const int tokens = min(kTokens, rows - int(blockIdx.y) * kTokens);
     const int end    = *position + t0 + tokens; // of the last token
     // The lane's query rows: token ta of the block, head 4 p + qp.
     const int ta = 8 * wm + (lane & 3) + 4 * hl;
@@ -496,22 +505,46 @@ __global__ void __launch_bounds__(128)
             }
         }
     }
-    int tile = blockIdx.x;
+    const auto flush_most = [&](int t_tile, int buf) {
+        if constexpr (kTokens == 8) {
+            if (tid < 16) {
+                const int tok  = tid >> 1;
+                const int half = tid & 1;
+                if (tok < tokens) {
+                    const unsigned hi =
+                        max(wmax[buf][2 * half][tok], wmax[buf][2 * half + 1][tok]);
+                    a.scores[std::int64_t(int(blockIdx.y) * kTokens + tok) * stride + keys_end +
+                             2 * t_tile + half] = hi;
+                }
+            }
+        }
+    };
+    int tile      = blockIdx.x;
+    int buffer    = 0;
+    int prev_tile = -1;
     fetch(tile);
     put(0);
     for (; tile * kIndexKeys < end; tile += gridDim.x) {
         __syncthreads(); // this tile is in place, and the one before it is read
         fetch(tile + gridDim.x);
-        const int buffer = tile / gridDim.x & 1;
-        // The lane's key of each eight: 32 wn + 8 j + (lane & 3) + 4 hl.
-        const __half* keys = &ks[buffer][32 * wn + (lane & 3) + 4 * hl][0];
-        float c[P][4][8];
+        if constexpr (kTokens == 8) {
+            if (prev_tile >= 0) { flush_most(prev_tile, buffer ^ 1); }
+        }
+        // The lane's key of each eight: key_base + 8 j + (lane & 3) + 4 hl.
+        const __half* keys = &ks[buffer][key_base + (lane & 3) + 4 * hl][0];
+        float c[P][kKeyBlocks][8];
 #    pragma unroll
-        for (int i = 0; i < 32 * P; ++i) { c[i / 32][i / 8 % 4][i % 8] = 0.f; }
+        for (int p = 0; p < P; ++p) {
+#    pragma unroll
+            for (int j = 0; j < kKeyBlocks; ++j) {
+#    pragma unroll
+                for (int i = 0; i < 8; ++i) { c[p][j][i] = 0.f; }
+            }
+        }
 #    pragma unroll
         for (int s = 0; s < 32; s += 2) {
 #    pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < kKeyBlocks; ++j) {
                 const uint4 b = *reinterpret_cast<const uint4*>(keys + 8 * j * kIndexPitch + 4 * s);
 #    pragma unroll
                 for (int p = 0; p < P; ++p) {
@@ -520,9 +553,9 @@ __global__ void __launch_bounds__(128)
                 }
             }
         }
-        float v[4][8]; // the quad pair's heads, weighted
+        float v[kKeyBlocks][8]; // the quad pair's heads, weighted
 #    pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < kKeyBlocks; ++j) {
 #    pragma unroll
             for (int i = 0; i < 8; ++i) {
                 v[j][i] = 0.f;
@@ -532,47 +565,100 @@ __global__ void __launch_bounds__(128)
                 }
             }
         }
-        // Lane bit 3 keeps keys 16 (qp >> 1) .. + 15 of the warp's 32, bit 2 then eight of those.
-        const bool up = qp & 2, low = qp & 1;
-        float u[2][8], z[8];
-#    pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        if constexpr (kTokens == 8) {
+            // Lane bit 3 keeps block (qp >> 1) of the warp's 16 keys, bit 2 then four of those.
+            const bool up = qp & 2, low = qp & 1;
+            float u[8], z[4];
 #    pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float keep = up ? v[2 + j][i] : v[j][i], give = up ? v[j][i] : v[2 + j][i];
-                u[j][i]          = keep + __shfl_xor_sync(0xffffffff, give, 8);
+                const float keep = up ? v[1][i] : v[0][i], give = up ? v[0][i] : v[1][i];
+                u[i]             = keep + __shfl_xor_sync(0xffffffff, give, 8);
             }
-        }
 #    pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float keep = low ? u[1][i] : u[0][i], give = low ? u[0][i] : u[1][i];
-            z[i]             = keep + __shfl_xor_sync(0xffffffff, give, 4);
-        }
-        unsigned largest[2] = {0, 0}; // of the warp's 32 keys, tokens r0 and r0 + 2
-#    pragma unroll
-        for (int i = 0; i < 8; i += 2) {
-            const int col = 32 * wn + 8 * qp + (i & 4) + (lane & 2), r = i >> 1 & 1;
-            const uint2 x = make_uint2(sortable(z[i] * column[buffer][col]),
-                                       sortable(z[i + 1] * column[buffer][col + 1]));
-            largest[r]    = max(largest[r], max(x.x, x.y));
-            if (r0 + 2 * r < tokens) {
-                *reinterpret_cast<uint2*>(
-                    a.scores + std::int64_t(int(blockIdx.y) * kIndexTokens + r0 + 2 * r) * stride +
-                    tile * kIndexKeys + col) = x;
+            for (int i = 0; i < 4; ++i) {
+                const float keep = low ? u[4 + i] : u[i], give = low ? u[i] : u[4 + i];
+                z[i]             = keep + __shfl_xor_sync(0xffffffff, give, 4);
             }
-        }
+            const int col    = key_base + 4 * qp + (lane & 2);
+            const float col0 = column[buffer][col], col1 = column[buffer][col + 1];
+            unsigned largest[2]; // of the warp's 16 keys, tokens r0 and r0 + 2
 #    pragma unroll
-        for (int r = 0; r < 2; ++r) {
-#    pragma unroll
-            for (int m = 2; m <= 8; m *= 2) {
-                largest[r] = max(largest[r], __shfl_xor_sync(0xffffffff, largest[r], m));
+            for (int r = 0; r < 2; ++r) {
+                const uint2 x =
+                    make_uint2(sortable(z[2 * r] * col0), sortable(z[2 * r + 1] * col1));
+                largest[r] = max(x.x, x.y);
+                if (r0 + 2 * r < tokens) {
+                    *reinterpret_cast<uint2*>(
+                        a.scores +
+                        std::int64_t(int(blockIdx.y) * kTokens + r0 + 2 * r) * stride +
+                        tile * kIndexKeys + col) = x;
+                }
             }
-            if (r0 + 2 * r < tokens && !(lane & 14)) {
-                a.scores[std::int64_t(int(blockIdx.y) * kIndexTokens + r0 + 2 * r) * stride +
-                         keys_end + 2 * tile + wn] = largest[r];
+#    pragma unroll
+            for (int r = 0; r < 2; ++r) {
+#    pragma unroll
+                for (int m = 2; m <= 8; m *= 2) {
+                    largest[r] = max(largest[r], __shfl_xor_sync(0xffffffff, largest[r], m));
+                }
+                if (!(lane & 14)) { wmax[buffer][warp][r0 + 2 * r] = largest[r]; }
+            }
+            prev_tile = tile;
+        } else {
+            // Lane bit 3 keeps keys 16 (qp >> 1) .. + 15 of the warp's 32, bit 2 then eight of those.
+            const bool up = qp & 2, low = qp & 1;
+            float u[2][8], z[8];
+#    pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#    pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float keep = up ? v[2 + j][i] : v[j][i],
+                                give = up ? v[j][i] : v[2 + j][i];
+                    u[j][i]          = keep + __shfl_xor_sync(0xffffffff, give, 8);
+                }
+            }
+#    pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float keep = low ? u[1][i] : u[0][i], give = low ? u[0][i] : u[1][i];
+                z[i]             = keep + __shfl_xor_sync(0xffffffff, give, 4);
+            }
+            unsigned largest[2] = {0, 0}; // of the warp's 32 keys, tokens r0 and r0 + 2
+#    pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const int col = 32 * wn + 8 * qp + (i & 4) + (lane & 2), r = i >> 1 & 1;
+                const uint2 x = make_uint2(sortable(z[i] * column[buffer][col]),
+                                           sortable(z[i + 1] * column[buffer][col + 1]));
+                largest[r]    = max(largest[r], max(x.x, x.y));
+                if (r0 + 2 * r < tokens) {
+                    *reinterpret_cast<uint2*>(
+                        a.scores +
+                        std::int64_t(int(blockIdx.y) * kTokens + r0 + 2 * r) * stride +
+                        tile * kIndexKeys + col) = x;
+                }
+            }
+#    pragma unroll
+            for (int r = 0; r < 2; ++r) {
+#    pragma unroll
+                for (int m = 2; m <= 8; m *= 2) {
+                    largest[r] = max(largest[r], __shfl_xor_sync(0xffffffff, largest[r], m));
+                }
+                if (r0 + 2 * r < tokens && !(lane & 14)) {
+                    a.scores[std::int64_t(int(blockIdx.y) * kTokens + r0 + 2 * r) * stride +
+                             keys_end + 2 * tile + wn] = largest[r];
+                }
             }
         }
         put(buffer ^ 1);
+        buffer ^= 1;
+    }
+    if constexpr (kTokens == 8) {
+        if (prev_tile >= 0) {
+            __syncthreads(); // final tile's wmax is in place
+            flush_most(prev_tile, buffer ^ 1);
+        }
+    } else {
+        (void)wmax;
+        (void)prev_tile;
+        (void)flush_most;
     }
 #endif
 }
@@ -1690,6 +1776,27 @@ bool hmma_attention(KvForm form, int) {
     return form == KvForm::Exact && ops::current_device_tier() == ops::DeviceTier::Volta;
 }
 
+template <class G, int kTokens>
+void configure_index_hmma_carveout(cudaStream_t stream) {
+    static std::atomic<std::uint64_t> configured_mask{0};
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) { return; }
+    const std::uint64_t bit = std::uint64_t(1) << device;
+    if ((configured_mask.load(std::memory_order_acquire) & bit) != 0) { return; }
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    const cudaError_t err = cudaFuncSetAttribute(
+        index_hmma_kernel<G, kTokens>, cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared);
+    if (err == cudaSuccess) {
+        configured_mask.fetch_or(bit, std::memory_order_release);
+    } else {
+        (void)cudaGetLastError();
+    }
+}
+
 template <class G>
 void configure_hmma_attention_carveout(cudaStream_t stream) {
     static std::atomic<std::uint64_t> configured_mask{0};
@@ -1748,13 +1855,29 @@ void select_positions(Attention a, const void* cache, const int* position, int l
     for (int first = 0; first < n; first += rows) {
         const int m = std::min(n - first, rows);
         if (tiles) {
-            const int y = (m + kIndexTokens - 1) / kIndexTokens;
-            const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
-            const auto kernel = hmma                     ? index_hmma_kernel<G>
-                                : f16                    ? index_f16_kernel<G>
-                                : a.form != KvForm::Bf16 ? index_tc_kernel<G, true>
-                                                         : index_tc_kernel<G, false>;
-            kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
+            if (hmma) {
+                if (m <= 8) {
+                    const int x = std::clamp(4 * sms, 1, keys / kIndexKeys);
+                    configure_index_hmma_carveout<G, 8>(stream);
+                    index_hmma_kernel<G, 8>
+                        <<<dim3(x, 1), 128, 0, stream>>>(a, cache, position, first, m, keys,
+                                                         stride);
+                } else {
+                    const int y = (m + kIndexTokens - 1) / kIndexTokens;
+                    const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
+                    configure_index_hmma_carveout<G, kIndexTokens>(stream);
+                    index_hmma_kernel<G, kIndexTokens>
+                        <<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys,
+                                                         stride);
+                }
+            } else {
+                const int y = (m + kIndexTokens - 1) / kIndexTokens;
+                const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
+                const auto kernel = f16                      ? index_f16_kernel<G>
+                                    : a.form != KvForm::Bf16 ? index_tc_kernel<G, true>
+                                                             : index_tc_kernel<G, false>;
+                kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
+            }
         } else {
             const auto kernel =
                 a.form != KvForm::Bf16 ? index_kernel<G, true> : index_kernel<G, false>;

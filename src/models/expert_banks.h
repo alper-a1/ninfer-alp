@@ -10,6 +10,7 @@
 #include "artifact/reader.h"
 #include "core/expert_delivery.h"
 #include "core/qtype.h"
+#include "core/weight.h"
 #include "models/expert_pinning.h"
 
 #include <array>
@@ -23,6 +24,7 @@ namespace ninfer::models {
 struct ExpertBanks {
     QType gate_up_type{}, down_type{};
     std::uint64_t gate_up_row_bytes = 0, down_row_bytes = 0;
+    bool down_tiles = false; // the down rows in column tiles (QuantLayout::ColumnTiles)
     ExpertDeliveryLayer delivery;
 };
 
@@ -33,6 +35,7 @@ struct ExpertBankShape {
     std::uint64_t experts = 0, width = 0, input = 0; // of a layer; gate and up are width x input
     bool gated = true; // An ungated MLP has only the up rows in the first bank.
     bool native_rows = false; // the family's products also take BF16 and MXFP8 rows
+    bool down_tiles  = false; // the family's down products also take column tiles
 };
 
 // Every layer's banks before they are materialized: their formats, and where each expert lies.
