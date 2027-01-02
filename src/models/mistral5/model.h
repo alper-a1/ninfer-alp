@@ -70,7 +70,10 @@ struct Model {
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
     std::vector<ExpertBanks> banks;
-    bool tiled = false; // every bank's w2 in column tiles (Layer::tiled)
+    bool tiled  = false; // every bank's w2 in column tiles (Layer::tiled)
+    bool w1_qpn = false; // every bank's w1 in Volta sm_70 QPN layout (Layer::w1_qpn)
+    std::vector<std::vector<float>> w1_ep_scales_host; // [bank][global_expert] for host residency
+    std::vector<DeviceBuffer> w1_ep_scales_dev;        // [rank] packed ep_scales for device residency
     int recurrent = 0, attention = 0, routed = 0;
 
     // Expert parallelism with the routed experts on the devices: rank r holds owners[bank][r] of
@@ -79,6 +82,7 @@ struct Model {
     // of the placement order: each rank's experts in turn.
     struct Piece {
         Weight w1{}, w2{};
+        const float* w1_ep_scales = nullptr;
     };
 
     ExpertOwners owners;

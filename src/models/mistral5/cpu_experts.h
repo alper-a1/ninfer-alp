@@ -16,9 +16,11 @@ namespace ninfer::models::mistral5 {
 class CpuExperts final : public ExpertCpuProducts {
 public:
     // The experts of a model whose latent rows have `latent` values and whose experts `width` rows,
-    // `routes` of them a token (kernels::route); `tiled`: their w2 is in column tiles.
+    // `routes` of them a token (kernels::route); `tiled`: their w2 is in column tiles; `w1_qpn`:
+    // their w1 is in Volta sm_70 single-blob QPN layout with per-layer local `w1_ep_scales`.
     CpuExperts(int latent, int width, int routes, bool tiled = false,
-               ops::GgufCpuBackend backend = ops::GgufCpuBackend::Automatic);
+               ops::GgufCpuBackend backend = ops::GgufCpuBackend::Automatic,
+               bool w1_qpn = false, std::vector<std::vector<float>> w1_ep_scales = {});
 
     // The tokens' BF16 latents [tokens][latent], what a call passes to ExpertDelivery::begin.
     [[nodiscard]] static std::size_t input_bytes(int latent, int tokens);
@@ -34,6 +36,7 @@ private:
     struct Group {
         const std::uint8_t* up   = nullptr;
         const std::uint8_t* down = nullptr;
+        float ep_scale           = 0.0F;
         int pairs[4]             = {};
         int size                 = 0;
         std::size_t at           = 0; // its first column of middle_ and rows_
@@ -41,7 +44,8 @@ private:
 
     int latent_, width_, routes_;
     ops::GgufCpuBackend backend_;
-    bool tiled_;
+    bool tiled_, w1_qpn_;
+    std::vector<std::vector<float>> w1_ep_scales_;
     std::vector<Group> groups_;
     std::vector<float> inputs_, middle_, rows_;
 };

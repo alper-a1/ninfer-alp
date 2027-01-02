@@ -147,6 +147,10 @@ void grouped_experts(const Layer& layer, const void* const* table, int count, co
 // in-place from GgufBlocks into ColumnTiles (kDownTile = 64).
 void repack_w2_column_tiles(void* data, int expert_count, int latent, int width,
                             cudaStream_t stream);
+// Repacks `expert_count` contiguous MXFP4 w1 experts [width, latent] on the current device
+// in-place from GgufBlocks into single-blob Volta QPN layout and writes per-expert ep_scales.
+void repack_w1_qpn(void* data, float* ep_scales_dev, int expert_count, int width, int latent,
+                   cudaStream_t stream);
 // grouped_experts' route for `fast` on a card with E4M3 tensor cores (experts_e4m3.cu): the pairs
 // grouped by expert as moe_sort_routes leaves them, `slots` blocks of active experts.
 template <class G>

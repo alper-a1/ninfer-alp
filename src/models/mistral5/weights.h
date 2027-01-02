@@ -103,7 +103,9 @@ struct Layer {
     Matrix router{}, compress{}, expand{};
     Weight shortcut{}, pre_norm{}, bias{}, latent_norm{};
     Weight w1{}, w2{};
-    bool tiled = false; // w2 in column tiles
+    bool tiled                = false; // w2 in column tiles
+    bool w1_qpn               = false; // w1 in Volta sm_70 single-blob QPN layout
+    const float* w1_ep_scales = nullptr; // device [local_experts] (ldexpf(1, 14 - shift))
 };
 
 } // namespace ninfer::models::mistral5

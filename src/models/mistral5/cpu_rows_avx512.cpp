@@ -34,6 +34,92 @@ void run(const CpuRowsCall& call) {
     });
 }
 
+// Single-blob Volta QPN w1 reader (pure AVX-512F + AVX2 + FMA; ZERO AVX512_VBMI).
+template <int C>
+void run_qpn_avx512(const CpuRowsCall& call) {
+    const __m512 values = _mm512_setr_ps(0.F, .5F, 1.F, 1.5F, 2.F, 3.F, 4.F, 6.F, -0.F, -.5F, -1.F,
+                                         -1.5F, -2.F, -3.F, -4.F, -6.F);
+    const __m512i idx_even =
+        _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i idx_odd =
+        _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    const __m512i v255         = _mm512_set1_epi32(255);
+    const __m512i vnan         = _mm512_set1_epi32(0x7FC00000);
+    const __m512 vgscale       = _mm512_set1_ps(call.ep_scale * 0x1p-14F);
+    const int sg_count         = call.k / 32;
+    const std::size_t codes_sz = std::size_t(call.n) * std::size_t(call.k) / 2;
+    const auto* codes          = reinterpret_cast<const std::uint32_t*>(call.weights);
+    const std::uint8_t* scales = call.weights + codes_sz;
+
+    auto eval_word = [&](__m512i q, const float* const (&xp)[C], __m512 (&blk)[C]) {
+        constexpr int kShifts[8] = {0, 16, 4, 20, 8, 24, 12, 28};
+        for (int j = 0; j < 8; ++j) {
+            const __m512i nib = kShifts[j] ? _mm512_srli_epi32(q, kShifts[j]) : q;
+            const __m512 w    = _mm512_permutexvar_ps(nib, values);
+            for (int c = 0; c < C; ++c) {
+                blk[c] = _mm512_fmadd_ps(w, _mm512_set1_ps(xp[c][j]), blk[c]);
+            }
+        }
+    };
+
+    alignas(64) float tmp[16];
+    for (int tile = call.begin / 32; tile < call.end / 32; ++tile) {
+        for (int ht = 0; ht < 2; ++ht) {
+            const int lane0 = ht * 16;
+            __m512 acc[C];
+            for (int c = 0; c < C; ++c) { acc[c] = _mm512_setzero_ps(); }
+            for (int sg = 0; sg < sg_count; ++sg) {
+                const std::size_t sg_idx =
+                    std::size_t(tile) * std::size_t(sg_count) + std::size_t(sg);
+                const __m512i e = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(scales + sg_idx * 32 + lane0)));
+                const __mmask16 nz     = _mm512_test_epi32_mask(e, e);
+                const __mmask16 is_nan = _mm512_cmpeq_epi32_mask(e, v255);
+                const __m512i sc_i     = _mm512_mask_mov_epi32(
+                    _mm512_maskz_mov_epi32(nz, _mm512_slli_epi32(e, 23)), is_nan, vnan);
+                const __m512 sc = _mm512_castsi512_ps(sc_i);
+
+                __m512 blk[C];
+                for (int c = 0; c < C; ++c) { blk[c] = _mm512_setzero_ps(); }
+                for (int half = 0; half < 2; ++half) {
+                    const std::uint32_t* cp =
+                        codes + (sg_idx * 64 + std::size_t(half) * 32 + std::size_t(lane0)) * 2;
+                    const __m512i v0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(cp));
+                    const __m512i v1 =
+                        _mm512_loadu_si512(reinterpret_cast<const __m512i*>(cp + 16));
+                    const __m512i qx = _mm512_permutex2var_epi32(v0, idx_even, v1);
+                    const __m512i qy = _mm512_permutex2var_epi32(v0, idx_odd, v1);
+                    const float* xp0[C];
+                    const float* xp1[C];
+                    for (int c = 0; c < C; ++c) {
+                        xp0[c] = call.x[c] + sg * 32 + half * 16;
+                        xp1[c] = xp0[c] + 8;
+                    }
+                    eval_word(qx, xp0, blk);
+                    eval_word(qy, xp1, blk);
+                }
+                for (int c = 0; c < C; ++c) { acc[c] = _mm512_fmadd_ps(sc, blk[c], acc[c]); }
+            }
+            const int row_off = ht * 4;
+            for (int c = 0; c < C; ++c) {
+                _mm512_store_ps(tmp, _mm512_mul_ps(acc[c], vgscale));
+                float* dst = call.out[c] + tile * 32 + row_off;
+                for (int qp = 0; qp < 4; ++qp) {
+                    _mm_storeu_ps(dst + qp * 8, _mm_load_ps(tmp + qp * 4));
+                }
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            float* dst = call.out[c] + tile * 32;
+            for (int off = 0; off < 32; off += 8) {
+                __m256 x = _mm256_loadu_ps(dst + off);
+                if (call.activate) { x = expert_relu2(x); }
+                _mm256_storeu_ps(dst + off, to_bf16(x));
+            }
+        }
+    }
+}
+
 } // namespace
 
 // cpu_tiles_avx2's sums, sixteen rows of a tile at a time (AVX-512F + AVX2 + FMA; zero VBMI).
@@ -117,6 +203,19 @@ void cpu_tiles_avx512(const CpuRowsCall& call) {
                                               _mm512_castps_pd(lane[0]), 1))));
             }
         }
+    }
+}
+
+void cpu_rows_qpn_avx512(const CpuRowsCall& call) {
+    switch (call.columns) {
+    case 1:
+        return run_qpn_avx512<1>(call);
+    case 2:
+        return run_qpn_avx512<2>(call);
+    case 3:
+        return run_qpn_avx512<3>(call);
+    default:
+        return run_qpn_avx512<4>(call);
     }
 }
 

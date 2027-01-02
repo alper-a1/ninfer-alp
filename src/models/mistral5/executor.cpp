@@ -187,6 +187,8 @@ struct Core {
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
+    DeviceBuffer w1_ep_scales_dev;
+    std::vector<const float*> w1_ep_scales_ptr;
     // Expert parallelism: device r serves experts [ranges[r].first, ranges[r].second) of every MoE
     // layer, from a delivery and cache of its own or, with the experts on the devices, from its
     // piece of the banks (Model::pieces). Rank 0 routes a call, sends its latent inputs and routes
@@ -209,6 +211,8 @@ struct Core {
         cudaEvent_t p2p_z1_ready_ev    = nullptr;
         cudaEvent_t p2p_z1_dma_ev      = nullptr;
         std::unique_ptr<ExpertDelivery> delivery;
+        DeviceBuffer w1_ep_scales_dev;
+        std::vector<const float*> w1_ep_scales_ptr;
         DeviceBuffer local, intermediate, moe_products, workspace; // its pairs' IDs, up products, raw products, grouping
         DeviceBuffer dense_tmp, dense_words, dense_products32, branch;
         DeviceBuffer p2p_in, p2p_out, p2p_flag, p2p_done;
@@ -944,6 +948,8 @@ struct Core {
         if (!m.banks.empty()) {
             const std::uint32_t held = ranges.empty() ? experts : ranges[0].second;
             std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, 0, held);
+            auto r0_ep_scales                        = local_w1_ep_scales(0, 0, held);
+            upload_w1_ep_scales(r0_ep_scales, w1_ep_scales_dev, w1_ep_scales_ptr);
             ExpertDeliveryOptions transport;
             transport.pair_capacity = options.prefill_chunk * routes;
             transport.top_k         = routes;
@@ -969,8 +975,10 @@ struct Core {
             }
             // Under expert parallelism Rank 0 still uses CPU experts for its misses (peer.cpu = {}).
             if (dma_share < 1) {
-                const int most              = kernels::grouped_pairs / routes;
-                cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes, m.tiled);
+                const int most = kernels::grouped_pairs / routes;
+                cpu_experts    = std::make_unique<CpuExperts>(
+                    latent, width, routes, m.tiled, ops::GgufCpuBackend::Automatic, m.w1_qpn,
+                    std::move(r0_ep_scales));
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
                 transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
@@ -991,6 +999,8 @@ struct Core {
                 rank.stream        = peers[r].stream;
                 peers[r].delivery  = std::make_unique<ExpertDelivery>(
                     rank, m.files, delivery_sources(r, ranges[r].first, ranges[r].second), peer);
+                upload_w1_ep_scales(local_w1_ep_scales(r, ranges[r].first, ranges[r].second),
+                                    peers[r].w1_ep_scales_dev, peers[r].w1_ep_scales_ptr);
             }
         }
     }
@@ -1043,6 +1053,8 @@ struct Core {
                 if (peer.dense_stream != peer.stream) { (void)cudaStreamDestroy(peer.dense_stream); }
             }
             peer.delivery.reset();
+            peer.w1_ep_scales_dev = {};
+            peer.w1_ep_scales_ptr.clear();
             peer.local        = {};
             peer.intermediate = {};
             peer.moe_products = {};
@@ -1099,6 +1111,54 @@ struct Core {
             sources.push_back(std::move(layer));
         }
         return sources;
+    }
+
+    // One device's per-layer local QPN w1 ep_scales matching delivery_sources(rank, first, last).
+    std::vector<std::vector<float>> local_w1_ep_scales(std::size_t rank, std::uint32_t first,
+                                                       std::uint32_t last) const {
+        std::vector<std::vector<float>> out;
+        if (!model.w1_qpn || model.w1_ep_scales_host.empty()) { return out; }
+        out.reserve(model.banks.size());
+        for (std::size_t b = 0; b < model.banks.size(); ++b) {
+            const auto& src = model.w1_ep_scales_host[b];
+            std::vector<float> row;
+            if (!host_owners.empty()) {
+                const auto& held = host_owners[b][rank];
+                row.reserve(held.size());
+                for (const std::uint32_t e : held) { row.push_back(src[e]); }
+            } else {
+                row.assign(src.begin() + first, src.begin() + last);
+            }
+            out.push_back(std::move(row));
+        }
+        return out;
+    }
+
+    static void upload_w1_ep_scales(const std::vector<std::vector<float>>& host_scales,
+                                    DeviceBuffer& dev_buf, std::vector<const float*>& ptrs) {
+        ptrs.clear();
+        if (host_scales.empty()) { return; }
+        std::size_t total = 0;
+        for (const auto& row : host_scales) { total += row.size(); }
+        if (total == 0) { return; }
+        std::vector<float> flat;
+        flat.reserve(total);
+        std::vector<std::size_t> offsets;
+        offsets.reserve(host_scales.size());
+        for (const auto& row : host_scales) {
+            offsets.push_back(flat.size());
+            flat.insert(flat.end(), row.begin(), row.end());
+        }
+        dev_buf = DeviceBuffer(flat.size() * sizeof(float));
+        dev_buf.copy_from_host(flat.data(), flat.size() * sizeof(float));
+        const auto* base = static_cast<const float*>(dev_buf.p);
+        ptrs.resize(host_scales.size());
+        for (std::size_t b = 0; b < host_scales.size(); ++b) { ptrs[b] = base + offsets[b]; }
+    }
+
+    const float* rank_w1_ep_scales(std::size_t rank, int bank) const {
+        const auto& ptrs = rank == 0 ? w1_ep_scales_ptr : peers[rank].w1_ep_scales_ptr;
+        return (bank >= 0 && std::size_t(bank) < ptrs.size()) ? ptrs[std::size_t(bank)] : nullptr;
     }
 
     // ---- Growing caches -----------------------------------------------------------------------
@@ -2544,29 +2604,31 @@ struct Core {
     // The product rows of a call's pairs whose experts `from` holds (`count` of them, which `ids`
     // number): a narrow call's in two stages around the transfer of the missing experts.
     void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
-                              int count, const int* ids, const B* x, B* intermediate, B* products,
-                              void* workspace, int n, cudaStream_t on) {
-        const auto table = from.tables(l.bank);
+                       std::size_t rank, int count, const int* ids, const B* x, B* intermediate,
+                       B* products, void* workspace, int n, cudaStream_t on) {
+        Layer copy = l;
+        if (copy.w1_qpn) { copy.w1_ep_scales = rank_w1_ep_scales(rank, copy.bank); }
+        const auto table = from.tables(copy.bank);
         if (from.fully_resident()) {
             if (narrow(n)) {
-                kernels::narrow_experts<G>(l, table, count, ids, x, intermediate, products,
+                kernels::narrow_experts<G>(copy, table, count, ids, x, intermediate, products,
                                            workspace, n, routes, on);
             } else {
-                kernels::expert_products<G>(l, table, count, ids, x, intermediate, products,
+                kernels::expert_products<G>(copy, table, count, ids, x, intermediate, products,
                                             workspace, n, routes, on, fast_experts);
             }
             return;
         }
         if (narrow(n)) {
-            kernels::narrow_experts<G>(l, table, count, c.cached_ids, x, intermediate, products,
+            kernels::narrow_experts<G>(copy, table, count, c.cached_ids, x, intermediate, products,
                                        workspace, n, routes, on);
             from.await(on);
-            kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products,
+            kernels::narrow_experts<G>(copy, table, count, c.missing_ids, x, intermediate, products,
                                        workspace, n, routes, on);
         } else {
             from.await(on);
-            kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,
-                                        n, routes, on, fast_experts);
+            kernels::expert_products<G>(copy, table, count, ids, x, intermediate, products,
+                                        workspace, n, routes, on, fast_experts);
         }
     }
 
@@ -2591,9 +2653,10 @@ struct Core {
                                          int(first), int(last), mine, peer.stream);
             if (!peer.delivery) {
                 // Its piece of the banks on its own device.
-                Layer piece = l;
-                piece.w1    = model.pieces[r][std::size_t(l.bank)].w1;
-                piece.w2    = model.pieces[r][std::size_t(l.bank)].w2;
+                Layer piece        = l;
+                piece.w1           = model.pieces[r][std::size_t(l.bank)].w1;
+                piece.w2           = model.pieces[r][std::size_t(l.bank)].w2;
+                piece.w1_ep_scales = model.pieces[r][std::size_t(l.bank)].w1_ep_scales;
                 kernels::expert_products<G>(piece, nullptr, int(last - first), mine,
                                          reinterpret_cast<const B*>(input),
                                          static_cast<B*>(peer.intermediate.p),
@@ -2603,7 +2666,7 @@ struct Core {
                 continue;
             }
             const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
-            held_products(l, *peer.delivery, c, int(last - first), mine,
+            held_products(l, *peer.delivery, c, r, int(last - first), mine,
                           reinterpret_cast<const B*>(input), static_cast<B*>(peer.intermediate.p),
                           static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream);
             exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
@@ -2808,14 +2871,15 @@ struct Core {
             }
             auto* raw_prod = static_cast<B*>(peer.moe_products.p);
             if (!peer.delivery) {
-                Layer piece = l;
-                piece.w1    = model.pieces[1][std::size_t(l.bank)].w1;
-                piece.w2    = model.pieces[1][std::size_t(l.bank)].w2;
+                Layer piece        = l;
+                piece.w1           = model.pieces[1][std::size_t(l.bank)].w1;
+                piece.w2           = model.pieces[1][std::size_t(l.bank)].w2;
+                piece.w1_ep_scales = model.pieces[1][std::size_t(l.bank)].w1_ep_scales;
                 kernels::expert_products<G>(piece, nullptr, int(last - first), mine, pd,
                                             static_cast<B*>(peer.intermediate.p), raw_prod,
                                             peer.workspace.p, n, routes, peer.stream, fast_experts);
             } else {
-                held_products(l, *peer.delivery, pc, int(last - first), mine, pd,
+                held_products(l, *peer.delivery, pc, 1, int(last - first), mine, pd,
                               static_cast<B*>(peer.intermediate.p), raw_prod, peer.workspace.p, n,
                               peer.stream);
             }
@@ -2845,7 +2909,7 @@ struct Core {
                                         static_cast<const int*>(local.p), down, tmp, products0,
                                         routing.p, n, routes, stream, fast_experts);
         } else {
-            held_products(l, *delivery, call, int(ranges[0].second),
+            held_products(l, *delivery, call, 0, int(ranges[0].second),
                           static_cast<const int*>(local.p), down, tmp, products0, routing.p, n,
                           stream);
         }
@@ -2906,9 +2970,10 @@ struct Core {
             ops::gguf::moe_local_experts(pids, int(pairs), int(first), int(last), mine, peer.stream);
             auto* raw_prod = static_cast<B*>(peer.moe_products.p);
             if (!peer.delivery) {
-                Layer piece = l;
-                piece.w1    = model.pieces[1][std::size_t(l.bank)].w1;
-                piece.w2    = model.pieces[1][std::size_t(l.bank)].w2;
+                Layer piece        = l;
+                piece.w1           = model.pieces[1][std::size_t(l.bank)].w1;
+                piece.w2           = model.pieces[1][std::size_t(l.bank)].w2;
+                piece.w1_ep_scales = model.pieces[1][std::size_t(l.bank)].w1_ep_scales;
                 kernels::expert_products<G>(piece, nullptr, int(last - first), mine, pd,
                                             static_cast<B*>(peer.intermediate.p), raw_prod,
                                             peer.workspace.p, n, routes, peer.stream, fast_experts);
@@ -2917,7 +2982,7 @@ struct Core {
                     peer.delivery->fully_resident()
                         ? ExpertDelivery::Call{}
                         : peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
-                held_products(l, *peer.delivery, pc, int(last - first), mine, pd,
+                held_products(l, *peer.delivery, pc, 1, int(last - first), mine, pd,
                               static_cast<B*>(peer.intermediate.p), raw_prod, peer.workspace.p, n,
                               peer.stream);
             }
@@ -2932,7 +2997,7 @@ struct Core {
                                         static_cast<const int*>(local.p), down, tmp, products0,
                                         routing.p, n, routes, stream, fast_experts);
         } else {
-            held_products(l, *delivery, call, int(ranges[0].second),
+            held_products(l, *delivery, call, 0, int(ranges[0].second),
                           static_cast<const int*>(local.p), down, tmp, products0, routing.p, n,
                           stream);
         }
@@ -2982,15 +3047,16 @@ struct Core {
                                          peer.moe_stream);
             auto* raw_prod = static_cast<B*>(peer.moe_products.p);
             if (!peer.delivery) {
-                Layer piece = l;
-                piece.w1    = model.pieces[1][std::size_t(l.bank)].w1;
-                piece.w2    = model.pieces[1][std::size_t(l.bank)].w2;
+                Layer piece        = l;
+                piece.w1           = model.pieces[1][std::size_t(l.bank)].w1;
+                piece.w2           = model.pieces[1][std::size_t(l.bank)].w2;
+                piece.w1_ep_scales = model.pieces[1][std::size_t(l.bank)].w1_ep_scales;
                 kernels::expert_products<G>(piece, nullptr, int(last - first), mine, pd,
                                             static_cast<B*>(peer.intermediate.p), raw_prod,
                                             peer.workspace.p, n, routes, peer.moe_stream,
                                             fast_experts);
             } else {
-                held_products(l, *peer.delivery, ExpertDelivery::Call{}, int(last - first), mine,
+                held_products(l, *peer.delivery, ExpertDelivery::Call{}, 1, int(last - first), mine,
                               pd, static_cast<B*>(peer.intermediate.p), raw_prod, peer.workspace.p,
                               n, peer.moe_stream);
             }
@@ -3004,7 +3070,7 @@ struct Core {
                                         static_cast<const int*>(local.p), down, moe_tmp, products0,
                                         routing.p, n, routes, sym_moe_stream, fast_experts);
         } else {
-            held_products(l, *delivery, call, int(ranges[0].second),
+            held_products(l, *delivery, call, 0, int(ranges[0].second),
                           static_cast<const int*>(local.p), down, moe_tmp, products0, routing.p, n,
                           sym_moe_stream);
         }
@@ -3052,9 +3118,10 @@ struct Core {
                                                  int(pairs), int(first), int(last), mine,
                                                  peer.stream);
                     if (!peer.delivery) {
-                        Layer piece = l;
-                        piece.w1    = model.pieces[1][std::size_t(l.bank)].w1;
-                        piece.w2    = model.pieces[1][std::size_t(l.bank)].w2;
+                        Layer piece        = l;
+                        piece.w1           = model.pieces[1][std::size_t(l.bank)].w1;
+                        piece.w2           = model.pieces[1][std::size_t(l.bank)].w2;
+                        piece.w1_ep_scales = model.pieces[1][std::size_t(l.bank)].w1_ep_scales;
                         kernels::expert_products<G>(
                             piece, nullptr, int(last - first), mine,
                             reinterpret_cast<const B*>(input),
@@ -3066,7 +3133,7 @@ struct Core {
                                 ? ExpertDelivery::Call{}
                                 : peer.delivery->begin(l.bank, mine, std::uint32_t(pairs),
                                                        peer.stream);
-                        held_products(l, *peer.delivery, c, int(last - first), mine,
+                        held_products(l, *peer.delivery, c, 1, int(last - first), mine,
                                       reinterpret_cast<const B*>(input),
                                       static_cast<B*>(peer.intermediate.p),
                                       static_cast<B*>(peer.p2p_out.p), peer.workspace.p, n,
@@ -3083,7 +3150,8 @@ struct Core {
             } else {
                 // A narrow call's experts at hand run while the others arrive or the CPU computes
                 // them.
-                held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
+                held_products(l, *delivery, call, 0,
+                              ranges.empty() ? experts : int(ranges[0].second),
                               ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
                               products, routing.p, n, stream);
             }

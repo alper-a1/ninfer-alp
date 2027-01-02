@@ -43,6 +43,15 @@ void tiles(const CpuRowsCall& call, ops::GgufCpuBackend backend) {
     cpu_tiles_scalar(call);
 }
 
+void rows_qpn(const CpuRowsCall& call, ops::GgufCpuBackend backend) {
+#if defined(NINFER_CPU_EXPERT_X86)
+    if (backend == ops::GgufCpuBackend::Avx512Vnni) { return cpu_rows_qpn_avx512(call); }
+    if (ops::gguf_cpu_backend_avx2(backend)) { return cpu_rows_qpn_avx2(call); }
+#endif
+    (void)backend;
+    cpu_rows_qpn_scalar(call);
+}
+
 // The kernels here multiply FP32 values: where the processor has AVX-512, its sixteen lanes run
 // before the AVX2 kernels that the GGUF products' AVX-VNNI choice would give.
 ops::GgufCpuBackend chosen(ops::GgufCpuBackend backend) {
@@ -59,6 +68,13 @@ constexpr float kValues[16] = {0.F,  .5F,  1.F,  1.5F,  2.F,  3.F,  4.F,  6.F,
 // The power of two of a block's exponent byte; byte 0 is the subnormal 2^-127.
 float block_scale(std::uint8_t exponent) {
     return exponent ? std::bit_cast<float>(std::uint32_t(exponent) << 23) : 0x1p-127F;
+}
+
+// Rebased QPN E8M0 scale byte matching GPU qpn_e8m0_to_half2: 0 -> 0.0f, 255 -> NaN, else 2^(sr-127).
+float qpn_scale(std::uint8_t sr) {
+    if (sr == 0U) { return 0.0F; }
+    if (sr == 255U) { return std::bit_cast<float>(0x7FC00000U); }
+    return std::bit_cast<float>(std::uint32_t(sr) << 23);
 }
 
 // The sum of a row's 32 lanes, activated and rounded to BF16: they fold on their halves first,
@@ -121,9 +137,56 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
     }
 }
 
-CpuExperts::CpuExperts(int latent, int width, int routes, bool tiled, ops::GgufCpuBackend backend)
-    : latent_(latent), width_(width), routes_(routes),
-      backend_(chosen(backend)), tiled_(tiled) {}
+void cpu_rows_qpn_scalar(const CpuRowsCall& call) {
+    const int sg_count           = call.k / 32;
+    const std::size_t codes_sz   = std::size_t(call.n) * std::size_t(call.k) / 2;
+    const auto* codes            = reinterpret_cast<const std::uint32_t*>(call.weights);
+    const std::uint8_t* scales   = call.weights + codes_sz;
+    const float gscale           = call.ep_scale * 0x1p-14F;
+    for (int tile = call.begin / 32; tile < call.end / 32; ++tile) {
+        for (int lane = 0; lane < 32; ++lane) {
+            const int row =
+                tile * 32 + ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+            float acc[kCpuColumns] = {};
+            for (int sg = 0; sg < sg_count; ++sg) {
+                const float sc =
+                    qpn_scale(scales[(std::size_t(tile) * std::size_t(sg_count) + std::size_t(sg)) *
+                                         32 +
+                                     std::size_t(lane)]);
+                if (sc == 0.0F) { continue; }
+                const std::size_t c_base =
+                    ((std::size_t(tile) * std::size_t(sg_count) + std::size_t(sg)) * 64 +
+                     std::size_t(lane)) *
+                    2;
+                const std::uint32_t q[4] = {codes[c_base + 0], codes[c_base + 1],
+                                            codes[c_base + 64], codes[c_base + 65]};
+                for (int c = 0; c < call.columns; ++c) {
+                    const float* x = call.x[c] + sg * 32;
+                    float blk      = 0.0F;
+                    for (int p = 0; p < 4; ++p) {
+                        const std::uint32_t w = q[p];
+                        const float* xp       = x + p * 8;
+                        for (int j = 0; j < 4; ++j) {
+                            blk = std::fma(kValues[(w >> (4 * j)) & 15U], xp[2 * j], blk);
+                            blk = std::fma(kValues[(w >> (16 + 4 * j)) & 15U], xp[2 * j + 1], blk);
+                        }
+                    }
+                    acc[c] = std::fma(sc, blk, acc[c]);
+                }
+            }
+            for (int c = 0; c < call.columns; ++c) {
+                float v = acc[c] * gscale;
+                if (call.activate) { v = expert_relu2(v); }
+                call.out[c][row] = bf16_value(v);
+            }
+        }
+    }
+}
+
+CpuExperts::CpuExperts(int latent, int width, int routes, bool tiled, ops::GgufCpuBackend backend,
+                       bool w1_qpn, std::vector<std::vector<float>> w1_ep_scales)
+    : latent_(latent), width_(width), routes_(routes), backend_(chosen(backend)), tiled_(tiled),
+      w1_qpn_(w1_qpn), w1_ep_scales_(std::move(w1_ep_scales)) {}
 
 std::size_t CpuExperts::input_bytes(int latent, int tokens) {
     return std::size_t(tokens) * latent * 2;
@@ -152,12 +215,21 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         if (work.blobs[i].size() < 2) {
             throw std::invalid_argument("Mistral 5 CPU experts: an expert without its blobs");
         }
+        float ep_scale = 0.0F;
+        if (w1_qpn_) {
+            if (work.layer >= w1_ep_scales_.size() ||
+                std::size_t(work.experts[i]) >= w1_ep_scales_[work.layer].size()) {
+                throw std::out_of_range("Mistral 5 CPU experts: QPN ep_scale index out of range");
+            }
+            ep_scale = w1_ep_scales_[work.layer][std::size_t(work.experts[i])];
+        }
         bool open = false;
         for (int p = 0; p < pairs; ++p) {
             if (work.ids[std::size_t(p)] != work.experts[i]) { continue; }
             if (!open || groups_.back().size == kCpuColumns) {
                 groups_.push_back({reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]),
                                    reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]),
+                                   ep_scale,
                                    {},
                                    0,
                                    columns});
@@ -172,8 +244,9 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
     const auto phase            = [&](bool up) {
         const int k         = up ? latent : width, n = up ? width : latent;
+        const bool in_qpn   = up && w1_qpn_;
         const bool in_tiles = !up && tiled_;
-        const int quantum   = in_tiles ? kDownTile : kRowQuantum;
+        const int quantum   = in_tiles ? kDownTile : (in_qpn ? 32 : kRowQuantum);
         std::vector<RowPart> parts;
         for (const Group& g : groups_) { parts.push_back({n, ExpertSplit::cpu_work(1.0, g.size)}); }
         const auto tasks = row_tasks(parts, threads, quantum);
@@ -183,16 +256,20 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             CpuRowsCall call;
             call.weights  = up ? g.up : g.down;
             call.k        = k;
+            call.n        = n;
             call.begin    = task.begin;
             call.end      = task.end;
             call.columns  = g.size;
+            call.ep_scale = g.ep_scale;
             call.activate = up;
             for (int c = 0; c < g.size; ++c) {
                 call.x[c]   = up ? inputs_.data() + std::size_t(g.pairs[c] / routes_) * latent
                                             : middle_.data() + (g.at + c) * width;
                 call.out[c] = (up ? middle_.data() : rows_.data()) + (g.at + c) * n;
             }
-            if (in_tiles) {
+            if (in_qpn) {
+                rows_qpn(call, backend_);
+            } else if (in_tiles) {
                 tiles(call, backend_);
             } else {
                 rows(call, backend_);

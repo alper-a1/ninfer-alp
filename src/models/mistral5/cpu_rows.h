@@ -12,12 +12,14 @@ namespace ninfer::models::mistral5 {
 inline constexpr int kCpuColumns = 4, kMxfp4Block = 17;
 
 struct CpuRowsCall {
-    const std::uint8_t* weights = nullptr; // row 0: k / 32 blocks of 17 bytes
+    const std::uint8_t* weights = nullptr; // row 0: k / 32 blocks of 17 bytes (or QPN blob)
     int k                       = 0;
+    int n                       = 0;       // total rows in the matrix (needed for QPN scales offset)
     int begin = 0, end = 0;
     int columns                 = 0;
     const float* x[kCpuColumns] = {};    // k values each
     float* out[kCpuColumns]     = {};    // out[c][r]
+    float ep_scale              = 0.0F;  // QPN per-expert scale (ldexpf(1, 14 - shift))
     bool activate               = false; // expert_relu2 of each sum
 };
 
@@ -30,5 +32,10 @@ void cpu_rows_avx512(const CpuRowsCall& call);
 void cpu_tiles_scalar(const CpuRowsCall& call);
 void cpu_tiles_avx2(const CpuRowsCall& call);
 void cpu_tiles_avx512(const CpuRowsCall& call);
+// Up-product sums from weights in Volta sm_70 single-blob QPN layout: begin and end are whole
+// 32-row QPN tiles, scaled by call.ep_scale * 2^-14.
+void cpu_rows_qpn_scalar(const CpuRowsCall& call);
+void cpu_rows_qpn_avx2(const CpuRowsCall& call);
+void cpu_rows_qpn_avx512(const CpuRowsCall& call);
 
 } // namespace ninfer::models::mistral5

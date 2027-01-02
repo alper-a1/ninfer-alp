@@ -6,10 +6,12 @@
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
+#include "ops/common/device_tier.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
@@ -69,6 +71,74 @@ void repack_w2_expert_column_tiles(std::uint8_t* expert, int latent, int width,
         }
         std::memcpy(tile_ptr, dst_tile, tile_bytes);
     }
+}
+
+inline std::uint32_t qpn_pack8_host(const std::uint8_t* b, int shift) {
+    const std::uint32_t n0 = (std::uint32_t(b[0]) >> shift) & 0xFU;
+    const std::uint32_t n1 = (std::uint32_t(b[2]) >> shift) & 0xFU;
+    const std::uint32_t n2 = (std::uint32_t(b[4]) >> shift) & 0xFU;
+    const std::uint32_t n3 = (std::uint32_t(b[6]) >> shift) & 0xFU;
+    const std::uint32_t n4 = (std::uint32_t(b[1]) >> shift) & 0xFU;
+    const std::uint32_t n5 = (std::uint32_t(b[3]) >> shift) & 0xFU;
+    const std::uint32_t n6 = (std::uint32_t(b[5]) >> shift) & 0xFU;
+    const std::uint32_t n7 = (std::uint32_t(b[7]) >> shift) & 0xFU;
+    return n0 | (n1 << 4) | (n2 << 8) | (n3 << 12) | (n4 << 16) | (n5 << 20) | (n6 << 24) |
+           (n7 << 28);
+}
+
+// Repack one MXFP4 w1 expert [width][latent] in-place from GgufBlocks into single-blob Volta QPN
+// layout ([0..N*K/2) uint2 codes[N/32][K/16][32], [N*K/2..N*K/2+N*K/32) rebased E8M0 scales
+// [N/32][K/32][32]) and return ep_scale = ldexpf(1.f, 14 - shift).
+float repack_w1_expert_qpn(std::uint8_t* expert, int width, int latent, std::uint8_t* scratch) {
+    const int sg_count           = latent / 32;
+    const std::size_t row_stride = std::size_t(sg_count) * 17;
+    const std::size_t codes_sz   = std::size_t(width) * std::size_t(latent) / 2;
+    const std::size_t exp_bytes  = std::size_t(width) * row_stride;
+
+    int ghi = 0;
+    for (int r = 0; r < width; ++r) {
+        const std::uint8_t* row = expert + std::size_t(r) * row_stride;
+        for (int sg = 0; sg < sg_count; ++sg) {
+            const int v = int(row[std::size_t(sg) * 17]);
+            if (v > 0 && v < 255 && v > ghi) { ghi = v; }
+        }
+    }
+    const int shift      = (ghi > 0) ? (142 - ghi) : 0;
+    const float ep_scale = std::ldexp(1.0F, 14 - shift);
+
+    auto* dst_codes          = reinterpret_cast<std::uint32_t*>(scratch);
+    std::uint8_t* dst_scales = scratch + codes_sz;
+    const int n_tiles        = width / 32;
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        for (int lane = 0; lane < 32; ++lane) {
+            const int r = tile * 32 + ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+            const std::uint8_t* row_ptr = expert + std::size_t(r) * row_stride;
+            for (int sg = 0; sg < sg_count; ++sg) {
+                const std::uint8_t* blk  = row_ptr + std::size_t(sg) * 17;
+                const std::size_t c_base =
+                    ((std::size_t(tile) * std::size_t(sg_count) + std::size_t(sg)) * 64 +
+                     std::size_t(lane)) *
+                    2;
+                dst_codes[c_base + 0]  = qpn_pack8_host(blk + 1, 0);
+                dst_codes[c_base + 1]  = qpn_pack8_host(blk + 9, 0);
+                dst_codes[c_base + 64] = qpn_pack8_host(blk + 1, 4);
+                dst_codes[c_base + 65] = qpn_pack8_host(blk + 9, 4);
+
+                const std::uint8_t s = blk[0];
+                std::uint8_t sr      = 0U;
+                if (s == 255U) {
+                    sr = 255U;
+                } else if (s > 0U) {
+                    const int v = int(s) + shift;
+                    if (v >= 103) { sr = static_cast<std::uint8_t>(v > 254 ? 254 : v); }
+                }
+                dst_scales[(std::size_t(tile) * std::size_t(sg_count) + std::size_t(sg)) * 32 +
+                           std::size_t(lane)] = sr;
+            }
+        }
+    }
+    std::memcpy(expert, scratch, exp_bytes);
+    return ep_scale;
 }
 
 template <class G>
@@ -773,6 +843,186 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
             std::fprintf(stderr,
                          "[alp-sm70-opt] Mistral 5 w2 ColumnTiles disabled via "
                          "NINFER_MISTRAL5_TILED_W2=0 (device, keeping GgufBlocks)\n");
+        }
+    }
+
+    bool all_volta = device.size() > 0;
+    for (std::size_t r = 0; r < device.size(); ++r) {
+        if (ops::device_tier(device.rank(r).device) != ops::DeviceTier::Volta) {
+            all_volta = false;
+            break;
+        }
+    }
+    const bool qpn_w1_opt_out = env_off("NINFER_MISTRAL5_QPN_W1");
+    const bool can_qpn_w1 =
+        all_volta && (width % 64 == 0) && (latent % 128 == 0) && !qpn_w1_opt_out;
+    const auto mark_layers_qpn = [&] {
+        out.w1_qpn = true;
+        for (auto& l : out.layers) {
+            if (l.bank >= 0) { l.w1_qpn = true; }
+        }
+        if (out.mtp && out.mtp->layer.bank >= 0) { out.mtp->layer.w1_qpn = true; }
+    };
+    if (!out.banks.empty()) {
+        if (can_qpn_w1) {
+            const std::uint64_t expected_w1_bytes =
+                std::uint64_t(width) * std::uint64_t(latent / 32) * 17ULL;
+            struct W1Target {
+                ExpertBlob* blob;
+                std::uint8_t* ptr;
+                std::size_t bank;
+                std::size_t expert;
+            };
+            std::vector<W1Target> targets;
+            targets.reserve(out.banks.size() * std::size_t(experts));
+            bool all_in_host_memory = true;
+            for (std::size_t b = 0; b < out.banks.size(); ++b) {
+                auto& bank = out.banks[b];
+                if (bank.gate_up_type != QType::GGUF_MXFP4) {
+                    all_in_host_memory = false;
+                    break;
+                }
+                for (std::size_t e = 0; e < bank.delivery.experts.size(); ++e) {
+                    auto& exp_blobs = bank.delivery.experts[e];
+                    if (exp_blobs.empty()) {
+                        all_in_host_memory = false;
+                        break;
+                    }
+                    ExpertBlob& w1_blob = exp_blobs[0];
+                    if (w1_blob.bytes != expected_w1_bytes) {
+                        all_in_host_memory = false;
+                        break;
+                    }
+                    std::uint8_t* ptr = nullptr;
+                    if (w1_blob.pinned != nullptr) {
+                        ptr = const_cast<std::uint8_t*>(
+                            static_cast<const std::uint8_t*>(w1_blob.pinned));
+                    } else if (w1_blob.extents.size() == 1 &&
+                               w1_blob.extents[0].memory != nullptr &&
+                               w1_blob.extents[0].bytes == expected_w1_bytes) {
+                        ptr = const_cast<std::uint8_t*>(
+                            reinterpret_cast<const std::uint8_t*>(w1_blob.extents[0].memory));
+                    } else {
+                        all_in_host_memory = false;
+                        break;
+                    }
+                    targets.push_back({&w1_blob, ptr, b, e});
+                }
+                if (!all_in_host_memory) { break; }
+            }
+            if (all_in_host_memory && !targets.empty()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                out.w1_ep_scales_host.assign(out.banks.size(), std::vector<float>(experts, 1.0F));
+                const unsigned nthreads =
+                    std::min<unsigned>(std::max(1u, std::thread::hardware_concurrency()), 12u);
+                std::atomic<std::size_t> next{0};
+                std::vector<std::thread> workers;
+                workers.reserve(nthreads);
+                for (unsigned t = 0; t < nthreads; ++t) {
+                    workers.emplace_back([&] {
+                        std::vector<std::uint8_t> scratch(expected_w1_bytes);
+                        while (true) {
+                            const std::size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= targets.size()) { break; }
+                            const W1Target& tgt = targets[idx];
+                            out.w1_ep_scales_host[tgt.bank][tgt.expert] =
+                                repack_w1_expert_qpn(tgt.ptr, width, latent, scratch.data());
+                        }
+                    });
+                }
+                for (auto& w : workers) { w.join(); }
+                for (const W1Target& tgt : targets) { tgt.blob->zero_tail = 0; }
+                mark_layers_qpn();
+                const double secs =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::fprintf(stderr,
+                             "[alp-sm70-opt] Mistral 5 w1 repacked in-place to QPN "
+                             "(host, layers=%zu, experts=%zu, bytes/expert=%llu, zero_tail=0, "
+                             "threads=%u, %.2f s)\n",
+                             out.banks.size(), targets.size(),
+                             static_cast<unsigned long long>(expected_w1_bytes), nthreads, secs);
+            } else {
+                std::fprintf(stderr,
+                             "[alp-sm70-opt] Mistral 5 w1 QPN skipped (not all experts "
+                             "resident in writable host RAM; keeping GgufBlocks)\n");
+            }
+        } else if (qpn_w1_opt_out) {
+            std::fprintf(stderr,
+                         "[alp-sm70-opt] Mistral 5 w1 QPN disabled via "
+                         "NINFER_MISTRAL5_QPN_W1=0 (host, keeping GgufBlocks)\n");
+        }
+    } else if (out.routed > 0) {
+        if (can_qpn_w1) {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!out.owners.empty()) {
+                out.w1_ep_scales_dev.resize(out.pieces.size());
+                for (std::size_t r = 0; r < out.pieces.size(); ++r) {
+                    RankBinding bind_rank(device, r);
+                    cudaStream_t st = device.rank(r).stream;
+                    std::size_t total_e = 0;
+                    for (std::size_t b = 0; b < out.pieces[r].size(); ++b) {
+                        total_e += out.owners[b][r].size();
+                    }
+                    if (total_e == 0) { continue; }
+                    out.w1_ep_scales_dev[r] = DeviceBuffer(total_e * sizeof(float));
+                    auto* dst_base          = static_cast<float*>(out.w1_ep_scales_dev[r].p);
+                    std::size_t off         = 0;
+                    for (std::size_t b = 0; b < out.pieces[r].size(); ++b) {
+                        const int cnt = int(out.owners[b][r].size());
+                        if (cnt > 0 && out.pieces[r][b].w1 != nullptr) {
+                            float* dst_sc = dst_base + off;
+                            kernels::repack_w1_qpn(const_cast<void*>(out.pieces[r][b].w1), dst_sc,
+                                                   cnt, width, latent, st);
+                            out.pieces[r][b].w1_ep_scales = dst_sc;
+                            off += std::size_t(cnt);
+                        }
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                }
+                for (auto& l : out.layers) {
+                    if (l.bank >= 0) {
+                        l.w1_ep_scales = out.pieces[0][std::size_t(l.bank)].w1_ep_scales;
+                    }
+                }
+                if (out.mtp && out.mtp->layer.bank >= 0) {
+                    out.mtp->layer.w1_ep_scales =
+                        out.pieces[0][std::size_t(out.mtp->layer.bank)].w1_ep_scales;
+                }
+            } else {
+                RankBinding bind_rank(device, 0);
+                cudaStream_t st = device.rank(0).stream;
+                out.w1_ep_scales_dev.resize(1);
+                out.w1_ep_scales_dev[0] =
+                    DeviceBuffer(std::size_t(out.routed) * std::size_t(experts) * sizeof(float));
+                auto* dst_base = static_cast<float*>(out.w1_ep_scales_dev[0].p);
+                for (auto& l : out.layers) {
+                    if (l.bank >= 0 && l.w1 != nullptr) {
+                        float* dst_sc = dst_base + std::size_t(l.bank) * std::size_t(experts);
+                        kernels::repack_w1_qpn(const_cast<void*>(l.w1), dst_sc, experts, width,
+                                               latent, st);
+                        l.w1_ep_scales = dst_sc;
+                    }
+                }
+                if (out.mtp && out.mtp->layer.bank >= 0 && out.mtp->layer.w1 != nullptr) {
+                    float* dst_sc =
+                        dst_base + std::size_t(out.mtp->layer.bank) * std::size_t(experts);
+                    kernels::repack_w1_qpn(const_cast<void*>(out.mtp->layer.w1), dst_sc, experts,
+                                           width, latent, st);
+                    out.mtp->layer.w1_ep_scales = dst_sc;
+                }
+                CUDA_CHECK(cudaStreamSynchronize(st));
+            }
+            mark_layers_qpn();
+            const double secs =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr,
+                         "[alp-sm70-opt] Mistral 5 w1 repacked in-place to QPN "
+                         "(device, routed_layers=%d, %.2f s)\n",
+                         out.routed, secs);
+        } else if (qpn_w1_opt_out) {
+            std::fprintf(stderr,
+                         "[alp-sm70-opt] Mistral 5 w1 QPN disabled via "
+                         "NINFER_MISTRAL5_QPN_W1=0 (device, keeping GgufBlocks)\n");
         }
     }
     return model;

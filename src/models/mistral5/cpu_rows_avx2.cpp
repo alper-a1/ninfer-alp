@@ -44,6 +44,94 @@ void run(const CpuRowsCall& call) {
     });
 }
 
+template <int C>
+void run_qpn_avx2(const CpuRowsCall& call) {
+    const __m256 magnitudes    = _mm256_setr_ps(0.F, .5F, 1.F, 1.5F, 2.F, 3.F, 4.F, 6.F);
+    const __m256i sign         = _mm256_set1_epi32(int(0x80000000U));
+    const __m256i zero_i       = _mm256_setzero_si256();
+    const __m256i v255         = _mm256_set1_epi32(255);
+    const __m256i vnan         = _mm256_set1_epi32(0x7FC00000);
+    const __m256 vgscale       = _mm256_set1_ps(call.ep_scale * 0x1p-14F);
+    const int sg_count         = call.k / 32;
+    const std::size_t codes_sz = std::size_t(call.n) * std::size_t(call.k) / 2;
+    const auto* codes          = reinterpret_cast<const std::uint32_t*>(call.weights);
+    const std::uint8_t* scales = call.weights + codes_sz;
+    constexpr int kRowLo[4]    = {0, 16, 4, 20};
+    constexpr int kRowHi[4]    = {8, 24, 12, 28};
+
+    auto eval_word = [&](__m256i q, const float* const (&xp)[C], __m256 (&blk)[C]) {
+        constexpr int kShifts[8] = {0, 16, 4, 20, 8, 24, 12, 28};
+        for (int j = 0; j < 8; ++j) {
+            const __m256i nib = kShifts[j] ? _mm256_srli_epi32(q, kShifts[j]) : q;
+            const __m256 w    = _mm256_castsi256_ps(_mm256_xor_si256(
+                _mm256_castps_si256(_mm256_permutevar8x32_ps(magnitudes, nib)),
+                _mm256_and_si256(_mm256_slli_epi32(nib, 28), sign)));
+            for (int c = 0; c < C; ++c) {
+                blk[c] = _mm256_fmadd_ps(w, _mm256_set1_ps(xp[c][j]), blk[c]);
+            }
+        }
+    };
+
+    for (int tile = call.begin / 32; tile < call.end / 32; ++tile) {
+        for (int blk8 = 0; blk8 < 4; ++blk8) {
+            const int lane0 = blk8 * 8;
+            __m256 acc[C];
+            for (int c = 0; c < C; ++c) { acc[c] = _mm256_setzero_ps(); }
+            for (int sg = 0; sg < sg_count; ++sg) {
+                const std::size_t sg_idx =
+                    std::size_t(tile) * std::size_t(sg_count) + std::size_t(sg);
+                const __m256i e = _mm256_cvtepu8_epi32(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(scales + sg_idx * 32 + lane0)));
+                const __m256i nz     = _mm256_cmpgt_epi32(e, zero_i);
+                const __m256i is_nan = _mm256_cmpeq_epi32(e, v255);
+                const __m256i norm   = _mm256_and_si256(nz, _mm256_slli_epi32(e, 23));
+                const __m256 sc      = _mm256_castsi256_ps(_mm256_blendv_epi8(norm, vnan, is_nan));
+
+                __m256 blk[C];
+                for (int c = 0; c < C; ++c) { blk[c] = _mm256_setzero_ps(); }
+                for (int half = 0; half < 2; ++half) {
+                    const std::uint32_t* cp =
+                        codes + (sg_idx * 64 + std::size_t(half) * 32 + std::size_t(lane0)) * 2;
+                    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cp));
+                    const __m256i v1 =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cp + 8));
+                    const __m256i qx = _mm256_permute4x64_epi64(
+                        _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v0),
+                                                              _mm256_castsi256_ps(v1), 0x88)),
+                        0xD8);
+                    const __m256i qy = _mm256_permute4x64_epi64(
+                        _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v0),
+                                                              _mm256_castsi256_ps(v1), 0xDD)),
+                        0xD8);
+                    const float* xp0[C];
+                    const float* xp1[C];
+                    for (int c = 0; c < C; ++c) {
+                        xp0[c] = call.x[c] + sg * 32 + half * 16;
+                        xp1[c] = xp0[c] + 8;
+                    }
+                    eval_word(qx, xp0, blk);
+                    eval_word(qy, xp1, blk);
+                }
+                for (int c = 0; c < C; ++c) { acc[c] = _mm256_fmadd_ps(sc, blk[c], acc[c]); }
+            }
+            for (int c = 0; c < C; ++c) {
+                const __m256 scaled = _mm256_mul_ps(acc[c], vgscale);
+                float* dst          = call.out[c] + tile * 32;
+                _mm_storeu_ps(dst + kRowLo[blk8], _mm256_castps256_ps128(scaled));
+                _mm_storeu_ps(dst + kRowHi[blk8], _mm256_extractf128_ps(scaled, 1));
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            float* dst = call.out[c] + tile * 32;
+            for (int off = 0; off < 32; off += 8) {
+                __m256 x = _mm256_loadu_ps(dst + off);
+                if (call.activate) { x = expert_relu2(x); }
+                _mm256_storeu_ps(dst + off, to_bf16(x));
+            }
+        }
+    }
+}
+
 } // namespace
 
 // cpu_rows_scalar's sums by column: lane j of the 32 takes column j of every block, for all the
@@ -132,6 +220,19 @@ void cpu_tiles_avx2(const CpuRowsCall& call) {
                 _mm256_storeu_ps(call.out[c] + first + 8 * s, to_bf16(lane[0]));
             }
         }
+    }
+}
+
+void cpu_rows_qpn_avx2(const CpuRowsCall& call) {
+    switch (call.columns) {
+    case 1:
+        return run_qpn_avx2<1>(call);
+    case 2:
+        return run_qpn_avx2<2>(call);
+    case 3:
+        return run_qpn_avx2<3>(call);
+    default:
+        return run_qpn_avx2<4>(call);
     }
 }
 
