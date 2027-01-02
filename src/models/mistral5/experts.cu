@@ -16,6 +16,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace ninfer::models::mistral5::kernels {
@@ -744,11 +745,11 @@ __global__ void __launch_bounds__(128, 4)
 __device__ __forceinline__ void mma884(float (&c)[8], unsigned a0, unsigned a1, unsigned b0,
                                        unsigned b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
-                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
-                   "+f"(c[6]), "+f"(c[7])
-                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
+          "+f"(c[6]), "+f"(c[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 #else
     (void)c;
     (void)a0;
@@ -758,7 +759,8 @@ __device__ __forceinline__ void mma884(float (&c)[8], unsigned a0, unsigned a1, 
 #endif
 }
 
-constexpr int kMaxNarrowPairs = 320;
+constexpr int kMaxNarrowPairs  = 320;
+constexpr int kMaxNarrowTokens = 16;
 
 struct NarrowPlan {
     int active_count;
@@ -767,10 +769,28 @@ struct NarrowPlan {
     int sorted_pairs[kMaxNarrowPairs];
 };
 
+constexpr std::size_t narrow_x_offset() {
+    return (sizeof(NarrowPlan) + 255) / 256 * 256; // 4096 B (256-byte aligned)
+}
+
+template <int K>
+constexpr std::size_t narrow_sc_offset() {
+    return narrow_x_offset() + std::size_t(kMaxNarrowTokens) * K * sizeof(__half);
+}
+
+template <int K>
+constexpr std::size_t narrow_workspace_bytes() {
+    return (narrow_sc_offset<K>() + std::size_t(kMaxNarrowTokens) * sizeof(float) + 255) / 256 *
+           256;
+}
+
+template <int K>
 __global__ void __launch_bounds__(256)
     compact_narrow_kernel(const int* __restrict__ ids, int pairs, int count,
-                          NarrowPlan* __restrict__ plan) {
+                          const B* __restrict__ x, int n, NarrowPlan* __restrict__ plan,
+                          __half* __restrict__ x_fp16, float* __restrict__ x_sc) {
     static_assert(experts <= 512);
+    static_assert(K % 256 == 0);
     __shared__ int s_count[512];
     __shared__ int s_start[512];
     __shared__ int s_pos[kMaxNarrowPairs];
@@ -830,19 +850,67 @@ __global__ void __launch_bounds__(256)
     __syncthreads();
     if (e >= 0) { plan->sorted_pairs[s_start[e] + s_pos[tid]] = tid; }
     if (e2 >= 0) { plan->sorted_pairs[s_start[e2] + s_pos[tid + 256]] = tid + 256; }
+
+    // 1-pass per-token BF16 -> FP16 + per-row power-of-2 scale for w1 (Up == true).
+    constexpr int kVecs  = K / 8;
+    constexpr int kIters = kVecs / 32;
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    for (int tok = warp; tok < n; tok += 8) {
+        const auto* src = reinterpret_cast<const uint4*>(x + std::int64_t(tok) * K);
+        uint4 vals[kIters];
+        float m = 0.0f;
+#pragma unroll
+        for (int it = 0; it < kIters; ++it) {
+            const uint4 v   = src[it * 32 + lane];
+            vals[it]        = v;
+            const float2 a0 = pair_of(v.x), a1 = pair_of(v.y);
+            const float2 a2 = pair_of(v.z), a3 = pair_of(v.w);
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a1.x), fabsf(a1.y))));
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a3.x), fabsf(a3.y))));
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, off));
+        }
+        float sc = 0.0f, inv_sc = 0.0f;
+        if (m > 0.0f) {
+            const int exp_biased = int((__float_as_uint(m) >> 23) & 0xffu);
+            const int sc_biased  = max(1, min(253, exp_biased - 14));
+            sc                   = __uint_as_float(unsigned(sc_biased) << 23);
+            inv_sc               = __uint_as_float(unsigned(254 - sc_biased) << 23);
+        }
+        if (lane == 0) { x_sc[tok] = sc; }
+        auto* dst = reinterpret_cast<uint4*>(x_fp16 + std::int64_t(tok) * K);
+#pragma unroll
+        for (int it = 0; it < kIters; ++it) {
+            const uint4 v    = vals[it];
+            const float2 a0  = pair_of(v.x), a1 = pair_of(v.y);
+            const float2 a2  = pair_of(v.z), a3 = pair_of(v.w);
+            const __half2 h0 = __floats2half2_rn(a0.x * inv_sc, a0.y * inv_sc);
+            const __half2 h1 = __floats2half2_rn(a1.x * inv_sc, a1.y * inv_sc);
+            const __half2 h2 = __floats2half2_rn(a2.x * inv_sc, a2.y * inv_sc);
+            const __half2 h3 = __floats2half2_rn(a3.x * inv_sc, a3.y * inv_sc);
+            dst[it * 32 + lane] = make_uint4(*reinterpret_cast<const unsigned*>(&h0),
+                                             *reinterpret_cast<const unsigned*>(&h1),
+                                             *reinterpret_cast<const unsigned*>(&h2),
+                                             *reinterpret_cast<const unsigned*>(&h3));
+        }
+    }
 }
 
 // Compacted multi-token Volta sm_70 HMMA.884 MoE decode kernel:
 // - Reads unique local experts from NarrowPlan (eliminating all -1 and duplicate CTAs).
-// - Keeps chunked-K (256 cols) 8.9 KiB SMEM footprint for both w1 and w2 (high occupancy).
+// - Keeps chunked-K (256 cols) 8.6 KiB SMEM footprint for both w1 and w2 (8 CTAs/SM at 96 KiB).
 // - now == 1: coalesced streaming scalar FP32 dot product.
-// - now >= 2 (up to 8 tokens/pass): coalesced HBM2 weight staging + direct E2M1->FP16 decode +
-//   per-chunk power-of-two scaled BF16->FP16 activations + Volta mma.m8n8k4 FP32 accumulation
-//   (4 quad-pairs split the 8 staged MXFP4 blocks, then reduce via 2 warp shuffles).
+// - now >= 2 (up to 8 tokens/pass): coalesced HBM2 weight staging + stream-decoded E2M1->FP16 +
+//   pre-converted FP16 inputs (Up) or constant 128x-scaled intermediate in [0, 256] (Down) +
+//   Volta mma.m8n8k4 direct FP32 accumulation (4 quad-pairs split 8 MXFP4 blocks, 2 warp shuffles).
 template <int K, int N, bool Up>
 __global__ void __launch_bounds__(128, 6)
     narrow_sm70_kernel(Weight base, const void* const* table, int count,
                        const NarrowPlan* __restrict__ plan, const B* __restrict__ x,
+                       const __half* __restrict__ x_fp16, const float* __restrict__ x_sc,
                        B* __restrict__ y, int routes) {
     const int u = int(blockIdx.y);
     if (u >= plan->active_count) { return; }
@@ -853,10 +921,7 @@ __global__ void __launch_bounds__(128, 6)
                   kStride % 8 == 0 && kWords * 8 <= kRowPitch);
     union XsBuf {
         float f1[kChunkCols];
-        struct {
-            __half h[8][kChunkCols + 8];
-            float sc[8];
-        } hm;
+        __half h[8][kChunkCols + 8];
     };
     __shared__ __align__(16) XsBuf xs;
     __shared__ __align__(16) unsigned char staged[4][8 * kRowPitch];
@@ -958,41 +1023,31 @@ __global__ void __launch_bounds__(128, 6)
 #pragma unroll
                 for (int g = warp; g < 8; g += 4) {
                     if (g < now) {
-                        const int p      = plan->sorted_pairs[first_pair + done + g];
-                        const auto* from = reinterpret_cast<const uint4*>(
-                            x + std::int64_t(Up ? p / routes : p) * K + first * kCols);
-                        const uint4 v   = from[lane];
-                        const float2 a0 = pair_of(v.x), a1 = pair_of(v.y);
-                        const float2 a2 = pair_of(v.z), a3 = pair_of(v.w);
-                        float m         = fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)),
-                                                fmaxf(fabsf(a1.x), fabsf(a1.y)));
-                        m               = fmaxf(m, fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)),
-                                                         fmaxf(fabsf(a3.x), fabsf(a3.y))));
-                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 16));
-                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 8));
-                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 4));
-                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 2));
-                        m               = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, 1));
-                        float sc = 0.0f, inv_sc = 0.0f;
-                        if (m > 0.0f) {
-                            const int exp_biased = int((__float_as_uint(m) >> 23) & 0xffu);
-                            const int sc_biased  = max(1, min(253, exp_biased - 6));
-                            sc                   = __uint_as_float(unsigned(sc_biased) << 23);
-                            inv_sc               = __uint_as_float(unsigned(254 - sc_biased) << 23);
+                        const int p = plan->sorted_pairs[first_pair + done + g];
+                        if constexpr (Up) {
+                            const auto* from = reinterpret_cast<const uint4*>(
+                                x_fp16 + std::int64_t(p / routes) * K + first * kCols);
+                            *reinterpret_cast<uint4*>(&xs.h[g][8 * lane]) = from[lane];
+                        } else {
+                            // intermediate comes from expert_relu2 in [0, 256]; *128 -> [0, 32768]
+                            // fits FP16 with zero overflow and exact BF16 mantissa.
+                            const auto* from = reinterpret_cast<const uint4*>(
+                                x + std::int64_t(p) * K + first * kCols);
+                            const uint4 v    = from[lane];
+                            const float2 a0  = pair_of(v.x), a1 = pair_of(v.y);
+                            const float2 a2  = pair_of(v.z), a3 = pair_of(v.w);
+                            const __half2 h0 = __floats2half2_rn(a0.x * 128.0f, a0.y * 128.0f);
+                            const __half2 h1 = __floats2half2_rn(a1.x * 128.0f, a1.y * 128.0f);
+                            const __half2 h2 = __floats2half2_rn(a2.x * 128.0f, a2.y * 128.0f);
+                            const __half2 h3 = __floats2half2_rn(a3.x * 128.0f, a3.y * 128.0f);
+                            *reinterpret_cast<uint4*>(&xs.h[g][8 * lane]) = make_uint4(
+                                *reinterpret_cast<const unsigned*>(&h0),
+                                *reinterpret_cast<const unsigned*>(&h1),
+                                *reinterpret_cast<const unsigned*>(&h2),
+                                *reinterpret_cast<const unsigned*>(&h3));
                         }
-                        const __half2 h0 = __floats2half2_rn(a0.x * inv_sc, a0.y * inv_sc);
-                        const __half2 h1 = __floats2half2_rn(a1.x * inv_sc, a1.y * inv_sc);
-                        const __half2 h2 = __floats2half2_rn(a2.x * inv_sc, a2.y * inv_sc);
-                        const __half2 h3 = __floats2half2_rn(a3.x * inv_sc, a3.y * inv_sc);
-                        *reinterpret_cast<uint4*>(&xs.hm.h[g][8 * lane]) = make_uint4(
-                            *reinterpret_cast<const unsigned*>(&h0),
-                            *reinterpret_cast<const unsigned*>(&h1),
-                            *reinterpret_cast<const unsigned*>(&h2),
-                            *reinterpret_cast<const unsigned*>(&h3));
-                        if (!lane) { xs.hm.sc[g] = sc; }
                     } else {
-                        *reinterpret_cast<uint4*>(&xs.hm.h[g][8 * lane]) = make_uint4(0u, 0u, 0u, 0u);
-                        if (!lane) { xs.hm.sc[g] = 0.0f; }
+                        *reinterpret_cast<uint4*>(&xs.h[g][8 * lane]) = make_uint4(0u, 0u, 0u, 0u);
                     }
                 }
                 stash();
@@ -1002,7 +1057,6 @@ __global__ void __launch_bounds__(128, 6)
                 } else if (done + 8 < members) {
                     fetch(0);
                 }
-                float chunk_acc[8] = {};
 #pragma unroll
                 for (int b_iter = 0; b_iter < 2; ++b_iter) {
                     const int bi        = q + 4 * b_iter;
@@ -1012,43 +1066,35 @@ __global__ void __launch_bounds__(128, 6)
                     unsigned word[5];
 #pragma unroll
                     for (int i = 0; i < 5; ++i) { word[i] = w32[i]; }
-                    unsigned a[8][2];
+                    unsigned cw[4];
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const unsigned cw = __funnelshift_r(word[j], word[j + 1], skew);
-                        codes_f16(cw, 0, a[j][0], a[j][1]);
-                        codes_f16(cw, 4, a[j + 4][0], a[j + 4][1]);
+                        cw[j] = __funnelshift_r(word[j], word[j + 1], skew);
                     }
                     float blk_acc[8]    = {};
-                    const __half* b_ptr = &xs.hm.h[own_row][bi * 32];
+                    const __half* b_ptr = &xs.h[own_row][bi * 32];
 #pragma unroll
-                    for (int ke = 0; ke < 8; ++ke) {
-                        const uint2 bv = *reinterpret_cast<const uint2*>(b_ptr + 4 * ke);
-                        mma884(blk_acc, a[ke][0], a[ke][1], bv.x, bv.y);
+                    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            unsigned a0, a1;
+                            codes_f16(cw[j], 4 * half, a0, a1);
+                            const uint2 bv =
+                                *reinterpret_cast<const uint2*>(b_ptr + 4 * (4 * half + j));
+                            mma884(blk_acc, a0, a1, bv.x, bv.y);
+                        }
                     }
                     const float s_lo = block_scale(tile[r_lo * kRowPitch + bi * kBlock]);
                     const float s_hi = block_scale(tile[r_hi * kRowPitch + bi * kBlock]);
-                    chunk_acc[0]     = __fmaf_rn(s_lo, blk_acc[0], chunk_acc[0]);
-                    chunk_acc[1]     = __fmaf_rn(s_lo, blk_acc[1], chunk_acc[1]);
-                    chunk_acc[2]     = __fmaf_rn(s_hi, blk_acc[2], chunk_acc[2]);
-                    chunk_acc[3]     = __fmaf_rn(s_hi, blk_acc[3], chunk_acc[3]);
-                    chunk_acc[4]     = __fmaf_rn(s_lo, blk_acc[4], chunk_acc[4]);
-                    chunk_acc[5]     = __fmaf_rn(s_lo, blk_acc[5], chunk_acc[5]);
-                    chunk_acc[6]     = __fmaf_rn(s_hi, blk_acc[6], chunk_acc[6]);
-                    chunk_acc[7]     = __fmaf_rn(s_hi, blk_acc[7], chunk_acc[7]);
+                    acc[0]           = __fmaf_rn(s_lo, blk_acc[0], acc[0]);
+                    acc[1]           = __fmaf_rn(s_lo, blk_acc[1], acc[1]);
+                    acc[2]           = __fmaf_rn(s_hi, blk_acc[2], acc[2]);
+                    acc[3]           = __fmaf_rn(s_hi, blk_acc[3], acc[3]);
+                    acc[4]           = __fmaf_rn(s_lo, blk_acc[4], acc[4]);
+                    acc[5]           = __fmaf_rn(s_lo, blk_acc[5], acc[5]);
+                    acc[6]           = __fmaf_rn(s_hi, blk_acc[6], acc[6]);
+                    acc[7]           = __fmaf_rn(s_hi, blk_acc[7], acc[7]);
                 }
-                const float sc0 = xs.hm.sc[c_lo];
-                const float sc1 = xs.hm.sc[c_lo + 1];
-                const float sc4 = xs.hm.sc[c_lo + 4];
-                const float sc5 = xs.hm.sc[c_lo + 5];
-                acc[0]          = __fmaf_rn(sc0, chunk_acc[0], acc[0]);
-                acc[1]          = __fmaf_rn(sc1, chunk_acc[1], acc[1]);
-                acc[2]          = __fmaf_rn(sc0, chunk_acc[2], acc[2]);
-                acc[3]          = __fmaf_rn(sc1, chunk_acc[3], acc[3]);
-                acc[4]          = __fmaf_rn(sc4, chunk_acc[4], acc[4]);
-                acc[5]          = __fmaf_rn(sc5, chunk_acc[5], acc[5]);
-                acc[6]          = __fmaf_rn(sc4, chunk_acc[6], acc[6]);
-                acc[7]          = __fmaf_rn(sc5, chunk_acc[7], acc[7]);
                 __syncthreads();
             }
 #pragma unroll
@@ -1064,8 +1110,12 @@ __global__ void __launch_bounds__(128, 6)
                     if (c < now) {
                         const int r = r_base + (lane & 1) + (i & 2) + 4 * h;
                         const int p = plan->sorted_pairs[first_pair + done + c];
-                        y[std::int64_t(p) * N + r] =
-                            __float2bfloat16_rn(Up ? expert_relu2(acc[i]) : acc[i]);
+                        if constexpr (Up) {
+                            const float v = acc[i] * x_sc[p / routes];
+                            y[std::int64_t(p) * N + r] = __float2bfloat16_rn(expert_relu2(v));
+                        } else {
+                            y[std::int64_t(p) * N + r] = __float2bfloat16_rn(acc[i] * 0x1p-7f);
+                        }
                     }
                 }
             }
@@ -1185,14 +1235,43 @@ void narrow_experts(const Layer& l, const void* const* table, int count, const i
                     int routes, cudaStream_t stream) {
     constexpr int latent = G::latent, width = G::width;
     const int pairs = n * routes;
-    if (workspace && pairs <= kMaxNarrowPairs && ops::current_device_volta()) {
-        auto* plan = static_cast<NarrowPlan*>(workspace);
-        compact_narrow_kernel<<<1, 256, 0, stream>>>(ids, pairs, count, plan);
+    if (workspace && pairs <= kMaxNarrowPairs && n > 0 && n <= kMaxNarrowTokens &&
+        ops::current_device_volta()) {
+        static std::atomic<std::uint64_t> carved_sm70{0};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            const std::uint64_t bit = std::uint64_t(1) << dev;
+            if ((carved_sm70.load(std::memory_order_relaxed) & bit) == 0) {
+                cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(stream, &st) == cudaSuccess &&
+                    st == cudaStreamCaptureStatusNone) {
+                    const cudaError_t e1 = cudaFuncSetAttribute(
+                        reinterpret_cast<const void*>(narrow_sm70_kernel<latent, width, true>),
+                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared);
+                    const cudaError_t e2 = cudaFuncSetAttribute(
+                        reinterpret_cast<const void*>(narrow_sm70_kernel<width, latent, false>),
+                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared);
+                    if (e1 == cudaSuccess && e2 == cudaSuccess) {
+                        carved_sm70.fetch_or(bit, std::memory_order_relaxed);
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+            }
+        }
+        auto* base_ws = static_cast<std::byte*>(workspace);
+        auto* plan    = reinterpret_cast<NarrowPlan*>(base_ws);
+        auto* x_fp16  = reinterpret_cast<__half*>(base_ws + narrow_x_offset());
+        auto* x_sc    = reinterpret_cast<float*>(base_ws + narrow_sc_offset<latent>());
+        compact_narrow_kernel<latent><<<1, 256, 0, stream>>>(
+            ids, pairs, count, input, n, plan, x_fp16, x_sc);
         const int max_active = std::min(pairs, count);
         narrow_sm70_kernel<latent, width, true><<<dim3(width / 32, max_active), 128, 0, stream>>>(
-            l.w1, table, count, plan, input, intermediate, routes);
+            l.w1, table, count, plan, input, x_fp16, x_sc, intermediate, routes);
         narrow_sm70_kernel<width, latent, false><<<dim3(latent / 32, max_active), 128, 0, stream>>>(
-            l.w2, table, count, plan, intermediate, products, routes);
+            l.w2, table, count, plan, intermediate, nullptr, nullptr, products, routes);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1233,7 +1312,7 @@ template <class G>
 std::size_t expert_workspace_bytes(int n, int routes) {
     const int pairs = n * routes;
     const std::size_t simt = simt_tier() ? std::size_t(simt_groups(pairs)) * sizeof(int2) + sizeof(int) : 0;
-    return std::max(round256(sizeof(NarrowPlan)),
+    return std::max(narrow_workspace_bytes<G::latent>(),
                     round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
                         std::max({ops::current_device_volta() ? volta_bytes<G>(pairs) : 0,
                                   turing_tier() ? turing_bytes(n, pairs) : 0, round256(simt)}));

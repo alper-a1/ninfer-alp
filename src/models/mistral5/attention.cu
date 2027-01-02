@@ -9,6 +9,7 @@
 #include "ops/common/mma.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 
@@ -635,14 +636,17 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
 constexpr int kLive = 2048;
 
 template <int Capacity>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, Capacity > 5376 ? 1 : 2)
     select_kernel(Attention a, const int* position, int first, int keys_end, int stride) {
-    constexpr int kBatch = 2048, kRows = kBatch / 256;
+    constexpr int kBatch = 1024, kRows = kBatch / 256;
     extern __shared__ unsigned shared[];
     unsigned* keys = shared;
     int* ids       = reinterpret_cast<int*>(shared + Capacity);
     __shared__ int above[8], equal[8];
-    __shared__ unsigned short live[kLive]; // the groups of 32 keys to read, of kLive in a row
+    __shared__ union {
+        unsigned short live[kLive]; // the groups of 32 keys to read, of kLive in a row
+        unsigned hist[256];         // 8-bit radix histogram inside kth(); disjoint from live[]
+    } sm;
     const int t = first + blockIdx.x, count = *position + t + 1;
     if (count <= index_top) { return; }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -650,25 +654,59 @@ __global__ void __launch_bounds__(256)
     const unsigned* scores = a.scores + std::int64_t(blockIdx.x) * stride;
     const unsigned* most   = keys_end ? scores + keys_end : nullptr;
 
-    // The largest key that `rank` of keys[0, m) reach, to its top bits down to `last`.
-    const auto kth = [&](int m, int rank, int last) {
-        unsigned key = 0;
+    // The largest key that `rank` of keys[0, m) reach (exact 4-pass 8-bit MSB radix select).
+    const auto kth = [&](int m, int rank) -> unsigned {
+        if (rank <= 0) { return ~0U; }
+        if (rank > m) { return 0U; }
+        unsigned prefix = 0, mask = 0;
+        unsigned rem = unsigned(rank);
 #pragma unroll 1
-        for (int bit = 31; bit >= last; --bit) {
-            const unsigned trial = key | 1U << bit;
-            int reached          = 0;
-            for (int i = tid; i < m; i += 256) { reached += keys[i] >= trial; }
-#pragma unroll
-            for (int i = 16; i; i >>= 1) { reached += __shfl_xor_sync(0xffffffff, reached, i); }
-            if (!lane) { above[warp] = reached; }
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            sm.hist[tid] = 0;
             __syncthreads();
-            reached = 0;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) { reached += above[w]; }
+            for (int i = tid; i < m; i += 256) {
+                const unsigned v = keys[i];
+                if ((v & mask) == prefix) {
+                    const unsigned b = (v >> shift) & 0xFFU;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    const unsigned peers = __match_any_sync(__activemask(), b);
+                    if (lane == (__ffs(int(peers)) - 1)) {
+                        atomicAdd(&sm.hist[b], unsigned(__popc(peers)));
+                    }
+#else
+                    atomicAdd(&sm.hist[b], 1U);
+#endif
+                }
+            }
             __syncthreads();
-            if (reached >= rank) { key = trial; }
+            const unsigned rev = 255U - unsigned(tid);
+            const unsigned h   = sm.hist[rev];
+            unsigned scan      = h;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const unsigned prev = __shfl_up_sync(0xffffffff, scan, d);
+                if (lane >= d) { scan += prev; }
+            }
+            if (lane == 31) { above[warp] = int(scan); }
+            __syncthreads();
+            unsigned warp_offset = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w < warp) { warp_offset += unsigned(above[w]); }
+            }
+            const unsigned incl = warp_offset + scan;
+            const unsigned excl = incl - h;
+            if (excl < rem && rem <= incl) {
+                equal[0] = int(rev);
+                equal[1] = int(excl);
+            }
+            __syncthreads();
+            const unsigned chosen = unsigned(equal[0]);
+            prefix |= chosen << shift;
+            mask |= 0xFFU << shift;
+            rem -= unsigned(equal[1]);
         }
-        return key;
+        return prefix;
     };
     // Passes the elements above `bound` and the first `ties` equal to it to sink(slot, i, key), in
     // order; adds how many are above it and how many equal it to `total`. `where` places each of its
@@ -725,10 +763,10 @@ __global__ void __launch_bounds__(256)
         for (int base = 0; base < groups; base += kLive) {
             const int2 reach =
                 compact(most + base, min(kLive, groups - base), bound - 1, 0,
-                        [&](int slot, int i, unsigned) { live[slot] = (unsigned short)i; });
+                        [&](int slot, int i, unsigned) { sm.live[slot] = (unsigned short)i; });
             __syncthreads();
             total = batches(total, scores, count, reach.x, bound, index_top,
-                            [&](int row) { return base + live[row]; }, sink);
+                            [&](int row) { return base + sm.live[row]; }, sink);
             __syncthreads(); // the list is read
         }
         return total;
@@ -741,7 +779,7 @@ __global__ void __launch_bounds__(256)
             keys[i] = scores[std::int64_t(i) * count / Capacity];
         }
         __syncthreads();
-        return kth(Capacity, max(1, int(rank)), 0);
+        return kth(Capacity, max(1, int(rank)));
     };
     constexpr int kMost = Capacity - index_top; // above a bound, beside 2048 equal to it
     unsigned bound = 0, low = 0, high = UINT_MAX;
@@ -760,7 +798,7 @@ __global__ void __launch_bounds__(256)
         unsigned next;
         if (many) { // the first candidates are a sample of them all
             low  = bound + 1;
-            next = kth(Capacity, int(Capacity * .5f * (index_top + kMost) / kept.x), 0);
+            next = kth(Capacity, int(Capacity * .5f * (index_top + kMost) / kept.x));
         } else {
             high = bound - 1;
             rank *= 1.5f;
@@ -769,7 +807,7 @@ __global__ void __launch_bounds__(256)
         bound = attempt < 4 && next >= low && next <= high ? next : low + (high - low) / 2;
     }
     const int m             = kept.x + min(kept.y, index_top);
-    const unsigned smallest = kth(m, index_top, 0);
+    const unsigned smallest = kth(m, index_top);
     __syncthreads();
     int more = 0;
     for (int i = tid; i < m; i += 256) { more += keys[i] > smallest; }
@@ -1647,10 +1685,30 @@ bool f16_attention(KvForm form, int n) {
            ops::current_device_tier() == ops::DeviceTier::Turing;
 }
 
-// E4M3 rows on Volta's FP16 tensor cores (attention_hmma_kernel), in the same calls.
-bool hmma_attention(KvForm form, int n) {
-    return form == KvForm::Exact && n > piece_tokens &&
-           ops::current_device_tier() == ops::DeviceTier::Volta;
+// E4M3 rows on Volta's FP16 tensor cores (attention_hmma_kernel), for decode/verify and prefill.
+bool hmma_attention(KvForm form, int) {
+    return form == KvForm::Exact && ops::current_device_tier() == ops::DeviceTier::Volta;
+}
+
+template <class G>
+void configure_hmma_attention_carveout(cudaStream_t stream) {
+    static std::atomic<std::uint64_t> configured_mask{0};
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) { return; }
+    const std::uint64_t bit = std::uint64_t(1) << device;
+    if ((configured_mask.load(std::memory_order_acquire) & bit) != 0) { return; }
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    const cudaError_t err = cudaFuncSetAttribute(
+        attention_hmma_kernel<G>, cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared);
+    if (err == cudaSuccess) {
+        configured_mask.fetch_or(bit, std::memory_order_release);
+    } else {
+        (void)cudaGetLastError();
+    }
 }
 
 // Shared memory holds 8192 candidates on the cards that allow a block 99 KiB of it.
@@ -1725,6 +1783,7 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
     int pieces           = 1;
     while (pieces < attention_pieces && 2 * pieces * blocks <= sms) { pieces *= 2; }
     if (hmma) {
+        configure_hmma_attention_carveout<G>(stream);
         attention_hmma_kernel<G>
             <<<dim3(n, pieces, groups), 128, 0, stream>>>(a, cache, position, parts);
     } else if (f16) {
