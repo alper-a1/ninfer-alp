@@ -1,4 +1,6 @@
 #include "models/mistral5/kv_rows.cuh"
+#define NINFER_MISTRAL5_GDP_DECODE_IMPL
+#include "models/mistral5/gdp_sm70.cuh"
 #include "core/arena.h"
 #include "core/paged_kv_view.h"
 #include "core/sealed_kv.h"
@@ -1289,7 +1291,11 @@ __global__ void delta_batched_kernel(Delta d, Weight a_log, Weight dt, DeltaBatc
 
 template <class G>
 void delta_batch(const Layer& l, Delta d, const DeltaBatch& batch, int total_n,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, void* workspace, std::size_t workspace_bytes) {
+    if (sm70::try_launch_gdp_decode<G>(l, d, batch, total_n, workspace, workspace_bytes, stream)) {
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     constexpr int heads = G::heads, q = heads * key, k = 3 * q, v = 3 * heads * value;
     const int conv_blocks = (q + k + v + 255) / 256;
     conv_qkv_batched_kernel<G><<<dim3(conv_blocks, batch.count), 256, 0, stream>>>(
@@ -1302,11 +1308,23 @@ void delta_batch(const Layer& l, Delta d, const DeltaBatch& batch, int total_n,
 
 template <class G>
 void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
-           cudaStream_t stream) {
+           cudaStream_t stream, std::size_t workspace_bytes) {
     constexpr int heads = G::heads, q = heads * key, k = 3 * q, v = 3 * heads * value;
-    if (n >= span_tokens) {
-        delta_spans<G>(l, d, conv, state, workspace, n, stream);
+    const bool use_spans = !trail.p && (n >= span_tokens || (n >= 64 && sm70::gdp_wy_enabled()));
+    if (use_spans) {
+        delta_spans<G>(l, d, conv, state, workspace, n, stream, workspace_bytes);
     } else {
+        DeltaBatch single{};
+        single.count    = 1;
+        single.first[0] = 0;
+        single.n[0]     = n;
+        single.state[0] = state;
+        single.conv[0]  = conv;
+        single.trail[0] = trail;
+        if (sm70::try_launch_gdp_decode<G>(l, d, single, n, workspace, workspace_bytes, stream)) {
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         const bool keeps = trail.p && n > 1;
         conv_kernel<G><<<(q + k + v) / 256, 256, 0, stream>>>(
             d, l.q_conv, l.k_conv, l.v_conv, conv, n,
@@ -1578,7 +1596,8 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
                                             unsigned*, int, int, cudaStream_t);                   \
     template void combine_add_norm<G>(const Layer&, const B*, const float*, const int*,           \
                                       const void*, bool, B*, int, int, cudaStream_t);             \
-    template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
+    template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t,      \
+                           std::size_t);                                                          \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \
     template void attend_sealed<G>(Attention, void*, const PagedKVLayerView&, const int*, int, int, \
                                    SealedLists, WorkspaceArena&, int, cudaStream_t);              \
@@ -1586,11 +1605,17 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void save_embeddings<G>(const float*, B*, int, cudaStream_t);
 NINFER_MISTRAL5_KERNELS(Nano)
 NINFER_MISTRAL5_KERNELS(Flash)
-template void delta<NanoHalf>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);
-template void delta<FlashHalf>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);
-template void delta_batch<Nano>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t);
-template void delta_batch<Flash>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t);
-template void delta_batch<NanoHalf>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t);
-template void delta_batch<FlashHalf>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t);
+template void delta<NanoHalf>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t,
+                              std::size_t);
+template void delta<FlashHalf>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t,
+                               std::size_t);
+template void delta_batch<Nano>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t, void*,
+                                std::size_t);
+template void delta_batch<Flash>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t, void*,
+                                 std::size_t);
+template void delta_batch<NanoHalf>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t,
+                                    void*, std::size_t);
+template void delta_batch<FlashHalf>(const Layer&, Delta, const DeltaBatch&, int, cudaStream_t,
+                                     void*, std::size_t);
 #undef NINFER_MISTRAL5_KERNELS
 } // namespace ninfer::models::mistral5::kernels

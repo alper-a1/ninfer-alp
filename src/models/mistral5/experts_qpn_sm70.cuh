@@ -16,7 +16,7 @@
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
 #define ONECAT_QPN_MMA_8N8K4(C, A0, A1, B0, B1)                      \
-  asm volatile(                                                      \
+  asm(                                                               \
       "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "             \
       "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "              \
       "{%0,%1,%2,%3,%4,%5,%6,%7};\n"                                 \
@@ -133,15 +133,10 @@ __global__ __launch_bounds__(128, 7) void narrow_qpn_w1_sm70_kernel(
   const int cnt = plan->pair_offset[grp + 1] - beg;
   if (cnt <= 0) return;
 
-  const int e        = plan->expert_id[grp];
-  const float ep_sc  = __ldg(w1_ep_scales + e);
-  const int tid      = static_cast<int>(threadIdx.x);
-  const int lane     = tid & 31;
-  const int warp     = tid >> 5;
-  const int t_loc    = warp >> 1;
-  const int ks       = warp & 1;
-  const int tile     = (static_cast<int>(blockIdx.x) << 1) + t_loc;
-  const int r        = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int e     = plan->expert_id[grp];
+  const int lane  = static_cast<int>(threadIdx.x) & 31;
+  const int warp  = static_cast<int>(threadIdx.x) >> 5;
+  const int tile  = (static_cast<int>(blockIdx.x) << 1) + (warp >> 1);
 
   constexpr int SG                 = K >> 5;
   constexpr int n_iters            = SG >> 1;
@@ -152,9 +147,9 @@ __global__ __launch_bounds__(128, 7) void narrow_qpn_w1_sm70_kernel(
       table ? static_cast<const unsigned char*>(table[e])
             : static_cast<const unsigned char*>(base) +
                   std::size_t(e) * kExpBytes;
-  const int sg_start = ks * n_iters;
   const std::size_t tile_sg_base =
-      std::size_t(tile) * std::size_t(SG) + std::size_t(sg_start);
+      std::size_t(tile) * std::size_t(SG) +
+      std::size_t((warp & 1) * n_iters);
   const uint2* cb =
       reinterpret_cast<const uint2*>(exp_ptr) + tile_sg_base * 64u + lane;
   const std::uint8_t* sb =
@@ -162,11 +157,20 @@ __global__ __launch_bounds__(128, 7) void narrow_qpn_w1_sm70_kernel(
 
 #pragma unroll 1
   for (int base_row = 0; base_row < cnt; base_row += 8) {
-    const int rows = min(8, cnt - base_row);
+    const int rows_pre = min(8, cnt - base_row);
     const int si =
-        (lane < rows) ? __ldg(plan->sorted_pairs + beg + base_row + lane) : 0;
-    const int my_slot = __shfl_sync(0xFFFFFFFFu, si, (r < rows) ? r : 0);
-    const int src_row = qpn_fast_div_routes(my_slot, routes);
+        (lane < rows_pre) ? __ldg(plan->sorted_pairs + beg + base_row + lane) : 0;
+    const int si_tok = (lane < rows_pre) ? qpn_fast_div_routes(si, routes) : 0;
+    // Pre-multiply ep_sc * x_sc[tok] once before the K-loop so ep_sc, x_sc, and
+    // qpn_fast_div_routes are all dead across the K-loop and epilogue (eliminating STACK:8 -> 0).
+    const float si_sc =
+        (lane < rows_pre)
+            ? (__ldg(w1_ep_scales + plan->expert_id[static_cast<int>(blockIdx.y)]) *
+               __ldg(x_sc + si_tok))
+            : 0.0f;
+    const int r        = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int src_row  = __shfl_sync(0xFFFFFFFFu, si_tok, (r < rows_pre) ? r : 0);
+    const int sg_start = ((static_cast<int>(threadIdx.x) >> 5) & 1) * n_iters;
     const uint4* xr_u4 =
         reinterpret_cast<const uint4*>(x_fp16 +
                                        std::size_t(src_row) * std::size_t(K)) +
@@ -222,13 +226,19 @@ __global__ __launch_bounds__(128, 7) void narrow_qpn_w1_sm70_kernel(
     }
 
     // Bank-free XOR-swizzled 4-row-pass SMEM epilogue (2 KiB total for BN=64).
+    // Re-derive warp/tile/rows here to minimize live registers across the K-loop.
+    const int rows       = min(8, cnt - base_row);
+    const int ep_warp    = static_cast<int>(threadIdx.x) >> 5;
+    const int ep_t_loc   = ep_warp >> 1;
+    const int ep_ks      = ep_warp & 1;
+    const int ep_tile    = (static_cast<int>(blockIdx.x) << 1) + ep_t_loc;
     const int qp         = (lane >> 2) & 3;
     const int rl0        = lane & 1;
     const int rl2        = rl0 + 2;
     const int col0       = qp * 8 + (lane & 2);
     const int swz        = rl0 << 2;
     const int my_row_off = (lane & 16) >> 2;
-    float* wcs           = cs[t_loc][ks];
+    float* wcs           = cs[ep_t_loc][ep_ks];
 
 #pragma unroll 1
     for (int row_off = 0; row_off < rows; row_off += 4) {
@@ -251,15 +261,14 @@ __global__ __launch_bounds__(128, 7) void narrow_qpn_w1_sm70_kernel(
       __syncthreads();
 
 #pragma unroll 1
-      for (int rl = ks; rl < pass_rows; rl += 2) {
+      for (int rl = ep_ks; rl < pass_rows; rl += 2) {
         const int idx      = rl * 32 + (lane ^ ((rl & 1) << 2));
         const int out_slot = __shfl_sync(0xFFFFFFFFu, si, row_off + rl);
-        const float tok_sc =
-            __ldg(x_sc + qpn_fast_div_routes(out_slot, routes));
-        const float val = (cs[t_loc][0][idx] + cs[t_loc][1][idx]) * (ep_sc * tok_sc);
+        const float row_sc = __shfl_sync(0xFFFFFFFFu, si_sc, row_off + rl);
+        const float val = (cs[ep_t_loc][0][idx] + cs[ep_t_loc][1][idx]) * row_sc;
         const std::size_t dst_idx =
             std::size_t(out_slot) * std::size_t(N) +
-            std::size_t(tile) * 32u + std::size_t(lane);
+            std::size_t(ep_tile) * 32u + std::size_t(lane);
         y[dst_idx] = __float2bfloat16_rn(expert_relu2(val));
       }
     }

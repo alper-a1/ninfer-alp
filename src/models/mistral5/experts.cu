@@ -1570,6 +1570,39 @@ __global__ void volta_round_kernel(const float4* from, uint2* to, std::int64_t q
     }
 }
 
+// Direct bitwise E2M1 -> FP16 * 2^-14 high bytes for four rows of one column
+// (adapted from 1Cat-vLLM 2.3.0 SM70 qpn_dequant8_tm, Copyright (c) 2025-2026 1CatAI):
+// each nibble c = (sign << 3) | mag (mag in 0..7) maps to FP16 high byte (sign << 7) | (mag << 1),
+// whose 16-bit word (hi << 8) is exact e2m1(c) * 2^-14 (0, 0.5, 1, 1.5, 2, 3, 4, 6 * 2^-14).
+__device__ __forceinline__ unsigned e2m1_f16_x2m14_hi(unsigned codes, int n) {
+    if (n == 0) {
+        return ((codes << 4) & 0x80808080u) | ((codes << 1) & 0x0E0E0E0Eu);
+    }
+    return (codes & 0x80808080u) | ((codes >> 3) & 0x0E0E0E0Eu);
+}
+
+// Rare-path FP16 scaling for w2 ColumnTiles E8M0 exponents exp > 128 (unrebased scales where
+// 2^(exp - 113) would overflow FP16). Exact for all |e2m1 * 2^(exp - 127)| <= 65504 and
+// saturates cleanly to +/-65504 (0 Inf, 0 NaN) for extreme exponents exp in 141..254.
+__device__ __forceinline__ void volta_scale_x2m14_high(__half2& x, __half2& y, unsigned exp) {
+    const unsigned e1 = (exp <= 143u ? (exp - 113u) : 30u) << 10;
+    const unsigned p1 = e1 | (e1 << 16);
+    const __half2 sc1 = *reinterpret_cast<const __half2*>(&p1);
+    const unsigned p2 = 0x78007800u; // 2^15 in half2
+    const __half2 sc2 = *reinterpret_cast<const __half2*>(&p2);
+    auto finish       = [&](__half2 v) {
+        v = __hmul2(v, sc1);
+        if (exp >= 144u) { v = __hadd2(v, v); }
+        const unsigned u  = *reinterpret_cast<const unsigned*>(&v);
+        const unsigned lo = (u & 0x8000u) | min(u & 0x7FFFu, 0x3FFFu);
+        const unsigned hi = ((u >> 16) & 0x8000u) | min((u >> 16) & 0x7FFFu, 0x3FFFu);
+        const unsigned c  = lo | (hi << 16);
+        return __hmul2(*reinterpret_cast<const __half2*>(&c), sc2);
+    };
+    x = finish(x);
+    y = finish(y);
+}
+
 // Volta's down products from column tiles (kDownTile rows) on the FP16 tensor cores: the pairs'
 // FP16 plane, their factors and the routing's tiles of J pairs, the fragments and the order of the
 // sums are the GGUF MoE matrix kernel's (ggml_bridge_sm70.cuh), so the products are its products of
@@ -1577,7 +1610,7 @@ __global__ void volta_round_kernel(const float4* from, uint2* to, std::int64_t q
 // columns at a time into shared memory of its own, lane 4 c + r columns 4 c ... 4 c + 3 of the rows
 // from 8 r on, and multiplies them.
 template <int K, int N, int J>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
     volta_tiled_kernel(Weight w2_base, const void* const* __restrict__ experts, int k_padded,
                        const __half* __restrict__ plane, const float* __restrict__ factors,
                        const int* __restrict__ sorted, const int* __restrict__ bounds,
@@ -1594,7 +1627,7 @@ __global__ void __launch_bounds__(128)
     const int tile = tiles[blockIdx.y], expert = tile & 0xFFFF;
     const int first   = bounds[expert] + (tile >> 16) * J;
     const int columns = min(J, bounds[expert + 1] - first);
-    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, h = lane >> 4;
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     for (int c = tid; c < J; c += 128) {
         pair_at[c]   = c < columns ? sorted[first + c] : 0;
         factor_at[c] = c < columns ? factors[first + c] : 0.f;
@@ -1609,8 +1642,9 @@ __global__ void __launch_bounds__(128)
     const int octet = lane & 3, quad = 4 * (lane >> 2);
     const int in_tile = rows0 % kDownTile + 8 * octet;
     // The rows and the column of each eight its fragments take.
-    const int base = ((lane >> 2) & 3) * 8, own = base + (lane & 3) + 4 * h;
-    const int column = (lane & 3) + 4 * h;
+    const int column = (lane & 3) + 4 * (lane >> 4);
+    const int own    = ((lane >> 2) & 3) * 8 + column;
+    const __half* plane_first = plane + std::int64_t(first) * k_padded;
     __half(&mine)[kWarpRows][kCols + 4] = widened[warp];
     float acc[J / 8][8] = {};
     for (int step = 0; step * kStep < K; ++step) {
@@ -1619,7 +1653,7 @@ __global__ void __launch_bounds__(128)
             const int c = i / (kStep / 8), q = i % (kStep / 8);
             uint4 v     = make_uint4(0u, 0u, 0u, 0u);
             if (c < columns) {
-                v = *reinterpret_cast<const uint4*>(plane + std::int64_t(first + c) * k_padded +
+                v = *reinterpret_cast<const uint4*>(plane_first + std::int64_t(c) * k_padded +
                                                     step * kStep + q * 8);
             }
             *reinterpret_cast<uint4*>(stage + c * kStride + q * 8) = v;
@@ -1636,56 +1670,66 @@ __global__ void __launch_bounds__(128)
             }
 #    pragma unroll
             for (int n = 0; n < 2; ++n) {
-                float v[4][4]; // [row][column]
+                unsigned hi[4];
 #    pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    unsigned a, b;
-                    codes_bf16(codes[i], 4 * n, a, b);
-                    const float2 p = pair_of(a), q = pair_of(b);
-                    v[0][i] = p.x, v[1][i] = p.y, v[2][i] = q.x, v[3][i] = q.y;
-                }
+                for (int i = 0; i < 4; ++i) { hi[i] = e2m1_f16_x2m14_hi(codes[i], n); }
+                const unsigned p01_lo = __byte_perm(hi[0], hi[1], 0x5140u);
+                const unsigned p01_hi = __byte_perm(hi[0], hi[1], 0x7362u);
+                const unsigned p23_lo = __byte_perm(hi[2], hi[3], 0x5140u);
+                const unsigned p23_hi = __byte_perm(hi[2], hi[3], 0x7362u);
+                const unsigned exps   = n ? e.y : e.x;
 #    pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    const float scale = block_scale((n ? e.y : e.x) >> 8 * r & 0xffu);
-                    const __half2 x   = __floats2half2_rn(v[r][0] * scale, v[r][1] * scale);
-                    const __half2 y   = __floats2half2_rn(v[r][2] * scale, v[r][3] * scale);
+                    const unsigned sel = (r & 1) ? 0x3424u : 0x1404u;
+                    const unsigned x_u = __byte_perm(r < 2 ? p01_lo : p01_hi, 0u, sel);
+                    const unsigned y_u = __byte_perm(r < 2 ? p23_lo : p23_hi, 0u, sel);
+                    const unsigned exp = (exps >> (8 * r)) & 0xffu;
+                    __half2 x          = *reinterpret_cast<const __half2*>(&x_u);
+                    __half2 y          = *reinterpret_cast<const __half2*>(&y_u);
+                    if (exp <= 128u) {
+                        const unsigned sh = exp >= 100u ? ((exp - 98u) << 10) : 0u;
+                        const unsigned sp = sh | (sh << 16);
+                        const __half2 sc  = *reinterpret_cast<const __half2*>(&sp);
+                        x                 = __hmul2(x, sc);
+                        y                 = __hmul2(y, sc);
+                    } else {
+                        volta_scale_x2m14_high(x, y, exp);
+                    }
                     *reinterpret_cast<uint2*>(&mine[8 * octet + 4 * n + r][quad]) =
                         make_uint2(*reinterpret_cast<const unsigned*>(&x),
                                    *reinterpret_cast<const unsigned*>(&y));
                 }
             }
             __syncwarp();
-            uint2 a[8];
-#    pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                a[i] = *reinterpret_cast<const uint2*>(&mine[own][4 * i]);
-            }
             const __half* b = stage + column * kStride + (s - step * (kStep / kCols)) * kCols;
 #    pragma unroll
-            for (int g = 0; g < J / 8; ++g) {
-                if (g * 8 >= columns) { break; }
+            for (int i = 0; i < 8; ++i) {
+                const uint2 a = *reinterpret_cast<const uint2*>(&mine[own][4 * i]);
 #    pragma unroll
-                for (int i = 0; i < 8; ++i) {
+                for (int g = 0; g < J / 8; ++g) {
+                    if (g * 8 >= columns) { break; }
                     const uint2 v = *reinterpret_cast<const uint2*>(b + g * 8 * kStride + 4 * i);
                     float(&c)[8]  = acc[g];
-                    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
-                                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-                                 "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]),
-                                   "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
-                                 : "r"(a[i].x), "r"(a[i].y), "r"(v.x), "r"(v.y));
+                    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+                        "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
+                          "+f"(c[6]), "+f"(c[7])
+                        : "r"(a.x), "r"(a.y), "r"(v.x), "r"(v.y));
                 }
             }
             __syncwarp(); // the next columns replace these
         }
     }
+    const int ep_row0 = int(blockIdx.x) * 4 * kWarpRows + (tid >> 5) * kWarpRows +
+                        ((lane >> 2) & 3) * 8 + (lane & 1) + 4 * (lane >> 4);
 #    pragma unroll
     for (int g = 0; g < J / 8; ++g) {
 #    pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int c = g * 8 + (i & 4) + (lane & 2) + (i & 1);
             if (c < columns) {
-                const int r = rows0 + base + (lane & 1) + (i & 2) + 4 * h;
+                const int r = ep_row0 + (i & 2);
                 out[std::int64_t(pair_at[c]) * N + r] =
                     __float2bfloat16_rn(acc[g][i] * factor_at[c]);
             }

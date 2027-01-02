@@ -191,15 +191,15 @@ struct DeltaBatch {
 
 template <class G>
 void delta(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
-           cudaStream_t stream);
+           cudaStream_t stream, std::size_t workspace_bytes = 0);
 template <class G>
 void delta_batch(const Layer& layer, Delta d, const DeltaBatch& batch, int total_n,
-                 cudaStream_t stream);
+                 cudaStream_t stream, void* workspace = nullptr, std::size_t workspace_bytes = 0);
 template <class G>
 std::size_t span_workspace_bytes(int n);
 template <class G>
 void delta_spans(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n,
-                 cudaStream_t stream);
+                 cudaStream_t stream, std::size_t workspace_bytes = 0);
 
 void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaStream_t stream);
 

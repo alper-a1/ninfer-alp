@@ -322,6 +322,7 @@ struct Core {
     bool borrows                               = false;
     float* span_rows                           = nullptr;
     B* prompt_scratch                          = nullptr;
+    std::size_t prompt_scratch_bytes           = 0;
     // A verification keeps the state after each of its tokens, so that a round that rejects drafts
     // takes the one after its last kept token. With many sequences it keeps only the state before
     // the call (`replays`), and the kept tokens run again.
@@ -2282,7 +2283,17 @@ struct Core {
                     pl.a_log  = l.a_log_peer;
                     pl.dt     = l.dt_peer;
                     pl.o_norm = l.o_norm_peer;
-                    if (n < kernels::span_tokens && int(parts.size()) <= kernels::projection_tokens) {
+                    void* pws = pd.out + std::size_t(n) * h_heads * value;
+                    const auto* ptmp_end =
+                        static_cast<const std::byte*>(peer.dense_tmp.p) + peer.dense_tmp.bytes;
+                    const std::size_t pws_bytes =
+                        reinterpret_cast<const std::byte*>(pws) < ptmp_end
+                            ? std::size_t(ptmp_end - reinterpret_cast<const std::byte*>(pws))
+                            : 0;
+                    const bool p_single_wy =
+                        parts.size() == 1 && !parts[0].trail.p && n >= 64;
+                    if (!p_single_wy && n < kernels::span_tokens &&
+                        int(parts.size()) <= kernels::projection_tokens) {
                         kernels::DeltaBatch pb{};
                         each([&](const Part& part, int row, int m, const int*) {
                             const int idx            = pb.count++;
@@ -2301,7 +2312,8 @@ struct Core {
                                                  ps.recurrence.bytes};
                             }
                         });
-                        kernels::delta_batch<HalfG>(pl, pd, pb, n, peer.dense_stream);
+                        kernels::delta_batch<HalfG>(pl, pd, pb, n, peer.dense_stream, pws,
+                                                    pws_bytes);
                     } else {
                         each([&](const Part& part, int row, int m, const int*) {
                             const std::uint32_t sidx = std::uint32_t(part.sequence - sequences.data());
@@ -2320,8 +2332,8 @@ struct Core {
                                 pd.q + row * h_q,         pd.k + row * h_k,       pd.v + row * h_v,
                                 pd.beta + row * h_beta,   pd.decay + row * h_heads,
                                 pd.gate + row * h_out,    pd.out + row * h_out};
-                            kernels::delta<HalfG>(pl, prows, pconv, pstate, pd.out + n * h_heads * value,
-                                                  m, pkept, peer.dense_stream);
+                            kernels::delta<HalfG>(pl, prows, pconv, pstate, pws, m, pkept,
+                                                  peer.dense_stream, pws_bytes);
                         });
                     }
                     void* pout = dense_p2p ? peer.p2p_out.p : dense_exchange->part(1);
@@ -2360,7 +2372,22 @@ struct Core {
                 read_ahead({{l.out, hidden, h_out},
                             {l.up, model.dense_tp ? width / 2 : width},
                             {l.down, hidden, model.dense_tp ? width / 2 : width}});
-                if (n < kernels::span_tokens && int(parts.size()) <= kernels::projection_tokens) {
+                void* r0_ws          = d.out + std::size_t(n) * h_heads * value;
+                const auto* r0_base  = prompt_scratch ? reinterpret_cast<const std::byte*>(prompt_scratch)
+                                                      : static_cast<const std::byte*>(scratch.p);
+                const std::size_t r0_total = prompt_scratch ? prompt_scratch_bytes : scratch.bytes;
+                const std::size_t r0_tail_guard =
+                    (n <= kernels::projection_tokens)
+                        ? std::size_t(n) * (routes * (width + latent) + 2 * latent) * sizeof(B)
+                        : 0;
+                const auto* r0_end = r0_base + (r0_total > r0_tail_guard ? r0_total - r0_tail_guard : 0);
+                const std::size_t r0_ws_bytes =
+                    reinterpret_cast<const std::byte*>(r0_ws) < r0_end
+                        ? std::size_t(r0_end - reinterpret_cast<const std::byte*>(r0_ws))
+                        : 0;
+                const bool r0_single_wy = parts.size() == 1 && !parts[0].trail.p && n >= 64;
+                if (!r0_single_wy && n < kernels::span_tokens &&
+                    int(parts.size()) <= kernels::projection_tokens) {
                     kernels::DeltaBatch db{};
                     each([&](const Part& part, int row, int m, const int*) {
                         const int idx = db.count++;
@@ -2376,7 +2403,7 @@ struct Core {
                                              part.trail.stride};
                         }
                     });
-                    kernels::delta_batch<HalfG>(l, d, db, n, stream);
+                    kernels::delta_batch<HalfG>(l, d, db, n, stream, r0_ws, r0_ws_bytes);
                 } else {
                     each([&](const Part& part, int row, int m, const int*) {
                         auto* state = reinterpret_cast<float*>(
@@ -2391,8 +2418,8 @@ struct Core {
                             d.q + row * h_q,        d.k + row * h_k,        d.v + row * h_v,
                             d.beta + row * h_beta,  d.decay + row * h_heads, d.gate + row * h_out,
                             d.out + row * h_out};
-                        kernels::delta<HalfG>(l, rows, conv, state, d.out + n * h_heads * value, m,
-                                              kept, stream);
+                        kernels::delta<HalfG>(l, rows, conv, state, r0_ws, m, kept, stream,
+                                              r0_ws_bytes);
                     });
                 }
                 if (use_fp32) {
@@ -2460,20 +2487,53 @@ struct Core {
                              tmp};
             run_projections();
             read_ahead({{l.out, hidden, gdp_out}, {l.up, model.dense_tp ? width / 2 : width}, {l.down, hidden, model.dense_tp ? width / 2 : width}});
-            each([&](const Part& part, int row, int m, const int*) {
-                auto* state = reinterpret_cast<float*>(
-                    static_cast<std::byte*>(part.sequence->recurrence.p) + l.state * state_stride);
-                auto* conv = reinterpret_cast<B*>(state + kernels::state_values<G>);
-                kernels::Trail kept;
-                if (part.trail.p) {
-                    kept = {part.trail.p + l.state * state_stride, part.trail.stride};
-                }
-                const kernels::Delta rows{
-                    d.q + row * gdp_q,     d.k + row * gdp_k,       d.v + row * gdp_v,
-                    d.beta + row * gdp_beta, d.decay + row * heads, d.gate + row * gdp_out,
-                    d.out + row * gdp_out};
-                kernels::delta<G>(l, rows, conv, state, d.out + n * heads * value, m, kept, stream);
-            });
+            void* r0_ws         = d.out + std::size_t(n) * heads * value;
+            const auto* r0_base = prompt_scratch ? reinterpret_cast<const std::byte*>(prompt_scratch)
+                                                 : static_cast<const std::byte*>(scratch.p);
+            const std::size_t r0_total = prompt_scratch ? prompt_scratch_bytes : scratch.bytes;
+            const std::size_t r0_tail_guard =
+                (n <= kernels::projection_tokens)
+                    ? std::size_t(n) * (routes * (width + latent) + 2 * latent) * sizeof(B)
+                    : 0;
+            const auto* r0_end = r0_base + (r0_total > r0_tail_guard ? r0_total - r0_tail_guard : 0);
+            const std::size_t r0_ws_bytes =
+                reinterpret_cast<const std::byte*>(r0_ws) < r0_end
+                    ? std::size_t(r0_end - reinterpret_cast<const std::byte*>(r0_ws))
+                    : 0;
+            const bool r0_single_wy = parts.size() == 1 && !parts[0].trail.p && n >= 64;
+            if (!r0_single_wy && n < kernels::span_tokens &&
+                int(parts.size()) <= kernels::projection_tokens) {
+                kernels::DeltaBatch db{};
+                each([&](const Part& part, int row, int m, const int*) {
+                    const int idx = db.count++;
+                    auto* state   = reinterpret_cast<float*>(
+                        static_cast<std::byte*>(part.sequence->recurrence.p) +
+                        l.state * state_stride);
+                    db.first[idx] = row;
+                    db.n[idx]     = m;
+                    db.state[idx] = state;
+                    db.conv[idx]  = reinterpret_cast<B*>(state + kernels::state_values<G>);
+                    if (part.trail.p) {
+                        db.trail[idx] = {part.trail.p + l.state * state_stride, part.trail.stride};
+                    }
+                });
+                kernels::delta_batch<G>(l, d, db, n, stream, r0_ws, r0_ws_bytes);
+            } else {
+                each([&](const Part& part, int row, int m, const int*) {
+                    auto* state = reinterpret_cast<float*>(
+                        static_cast<std::byte*>(part.sequence->recurrence.p) + l.state * state_stride);
+                    auto* conv = reinterpret_cast<B*>(state + kernels::state_values<G>);
+                    kernels::Trail kept;
+                    if (part.trail.p) {
+                        kept = {part.trail.p + l.state * state_stride, part.trail.stride};
+                    }
+                    const kernels::Delta rows{
+                        d.q + row * gdp_q,     d.k + row * gdp_k,       d.v + row * gdp_v,
+                        d.beta + row * gdp_beta, d.decay + row * heads, d.gate + row * gdp_out,
+                        d.out + row * gdp_out};
+                    kernels::delta<G>(l, rows, conv, state, r0_ws, m, kept, stream, r0_ws_bytes);
+                });
+            }
             linear(l.out, d.out, y, hidden, gdp_out, n);
             return;
         }
@@ -4127,22 +4187,26 @@ struct Core {
                 if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
                     prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
                                                           std::size_t(n) * span_row);
+                    prompt_scratch_bytes = borrowed.bytes - std::size_t(n) * span_row;
                 }
                 run(std::array{Part{&seq, 0, n, verifies ? trail(slot, std::uint32_t(n)) : kernels::Trail{}}}, n,
                     int(seq.position) + n, int(rows), int(first));
-                span_rows      = nullptr;
-                prompt_scratch = nullptr;
+                span_rows            = nullptr;
+                prompt_scratch       = nullptr;
+                prompt_scratch_bytes = 0;
             }
         } else {
             span_rows = static_cast<float*>(borrowed.p);
             if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
                                                       std::size_t(n) * span_row);
+                prompt_scratch_bytes = borrowed.bytes - std::size_t(n) * span_row;
             }
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot, std::uint32_t(n)) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
-            span_rows      = nullptr;
-            prompt_scratch = nullptr;
+            span_rows            = nullptr;
+            prompt_scratch       = nullptr;
+            prompt_scratch_bytes = 0;
         }
         give_back(borrowed);
         sealed_by(seq, seq.position, std::uint32_t(n));

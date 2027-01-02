@@ -8,6 +8,8 @@
 // keys, and scan_kernel takes each row of the state through the tokens with three dot products and
 // one pass of updates a token. All of it is FP32, as the one-token-at-a-time delta_kernel.
 #include "models/mistral5/device_math.cuh"
+#define NINFER_MISTRAL5_GDP_WY_IMPL
+#include "models/mistral5/gdp_sm70.cuh"
 
 #include "core/device_launch.h"
 #include "ops/common/device_multiprocessors.h"
@@ -269,19 +271,34 @@ B* convolve(B* x, Weight weights, B* past, B* edges, int n, cudaStream_t stream)
 template <class G>
 std::size_t span_workspace_bytes(int n) {
     const std::size_t segments = (n + kSegment - 1) / kSegment;
-    return 256 + std::max(std::size_t(history<G>) * (segments + 1) * sizeof(B),
-                          std::size_t(n) * G::heads * sizeof(Record));
+    const std::size_t base     = 256 + std::max(std::size_t(history<G>) * (segments + 1) * sizeof(B),
+                                                std::size_t(n) * G::heads * sizeof(Record));
+    return std::max(base, sm70::wy_workspace_bytes<G>(n));
 }
 
 template <class G>
 void delta_spans(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, std::size_t workspace_bytes) {
     constexpr int q = G::heads * key, k = 3 * q, v = 3 * G::heads * value;
-    const auto base = (reinterpret_cast<std::uintptr_t>(workspace) + 255) / 256 * 256;
-    B* edges        = reinterpret_cast<B*>(base);
-    edges           = convolve<q>(d.q, l.q_conv, conv, edges, n, stream);
-    edges           = convolve<k>(d.k, l.k_conv, conv + 3 * q, edges, n, stream);
+    const auto raw_addr = reinterpret_cast<std::uintptr_t>(workspace);
+    const auto base     = (raw_addr + 255) / 256 * 256;
+    const std::size_t align_pad = base - raw_addr;
+    B* edges            = reinterpret_cast<B*>(base);
+    edges               = convolve<q>(d.q, l.q_conv, conv, edges, n, stream);
+    edges               = convolve<k>(d.k, l.k_conv, conv + 3 * q, edges, n, stream);
     (void)convolve<v>(d.v, l.v_conv, conv + 3 * (q + k), edges, n, stream);
+    const std::size_t avail =
+        workspace_bytes > align_pad
+            ? (workspace_bytes - align_pad)
+            : (workspace_bytes == 0 ? (span_workspace_bytes<G>(n) > align_pad
+                                           ? span_workspace_bytes<G>(n) - align_pad
+                                           : 0)
+                                    : 0);
+    if (sm70::try_launch_gdp_chunk_prefill<G>(l, d, state, reinterpret_cast<void*>(base), avail, n,
+                                              stream)) {
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     auto* records = reinterpret_cast<Record*>(base);
     record_kernel<G><<<(n * G::heads + 7) / 8, 256, 0, stream>>>(d, l.a_log, l.dt, records, n);
     // 16 rows a block while those blocks fit on the SMs at once; 32 when they would not, which
@@ -299,11 +316,15 @@ void delta_spans(const Layer& l, Delta d, B* conv, float* state, void* workspace
 
 template std::size_t span_workspace_bytes<Nano>(int);
 template std::size_t span_workspace_bytes<Flash>(int);
-template void delta_spans<Nano>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
-template void delta_spans<Flash>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
+template void delta_spans<Nano>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t,
+                                std::size_t);
+template void delta_spans<Flash>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t,
+                                 std::size_t);
 template std::size_t span_workspace_bytes<NanoHalf>(int);
 template std::size_t span_workspace_bytes<FlashHalf>(int);
-template void delta_spans<NanoHalf>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
-template void delta_spans<FlashHalf>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
+template void delta_spans<NanoHalf>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t,
+                                    std::size_t);
+template void delta_spans<FlashHalf>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t,
+                                     std::size_t);
 
 } // namespace ninfer::models::mistral5::kernels

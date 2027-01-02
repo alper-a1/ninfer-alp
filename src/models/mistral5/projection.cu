@@ -10,6 +10,7 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <stdexcept>
@@ -362,8 +363,33 @@ __device__ __forceinline__ unsigned bf2_to_fp16x2_sat(unsigned bf2) {
     return *reinterpret_cast<const unsigned*>(&h);
 }
 
+// Compile-time unrolled Parts selector (adapted from 1Cat-vLLM 2.3.0 SM70
+// fp16_rows_decode.cu / fp16_rows_verify.cu, Copyright (c) 2025-2026 1CatAI):
+// avoids runtime indexing into by-value Parts so nvcc keeps it in constant bank c[0x0]
+// with zero local-memory spill.
+template <int kRows>
+__device__ __forceinline__ void select_part(const Parts& parts, int block_x, Projection& part,
+                                            int& tile) {
+    part       = parts.at[0];
+    tile       = block_x;
+    bool found = false;
+#pragma unroll
+    for (int i = 0; i < projection_parts; ++i) {
+        if (!found && i < parts.count) {
+            const int ntiles = (parts.at[i].rows + kRows - 1) / kRows;
+            if (tile < ntiles) {
+                part  = parts.at[i];
+                found = true;
+            } else {
+                tile -= ntiles;
+            }
+        }
+    }
+}
+
 // Lightweight 8-row coalesced weight holder for Volta Tensor Core projection (single-register-copy,
 // reused for c+1 prefetch right before the mma884 loop once c is unpacked into warp-private SMEM).
+// Streaming weights use __ldcs to avoid evicting shared activations (loaded via __ldg) from L2.
 template <Form F>
 struct TcWeights8;
 
@@ -375,8 +401,8 @@ struct TcWeights8<Form::Words> {
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const int sr = (first + r < rows) ? r : 0;
-            w[r] = *reinterpret_cast<const uint4*>(
-                base + std::int64_t(sr) * cols * 2 + 512 * c + 16 * lane);
+            w[r] = __ldcs(reinterpret_cast<const uint4*>(
+                base + std::int64_t(sr) * cols * 2 + 512 * c + 16 * lane));
         }
     }
     __device__ __forceinline__ void unpack_to_smem(__half* dst, int stride, int lane) const {
@@ -402,9 +428,10 @@ struct TcWeights8<Form::Mxfp8> {
         for (int r = 0; r < 8; ++r) {
             const int gr = first + r < rows ? (first + r) : first;
             const int sr = gr - first;
-            codes[r] = *reinterpret_cast<const uint2*>(
-                base + std::int64_t(sr) * cols + kChunk * c + 8 * lane);
-            scale[r] = scales[std::int64_t(gr) * (cols / 32) + (kChunk / 32) * c + (lane >> 2)];
+            codes[r] = __ldcs(reinterpret_cast<const uint2*>(
+                base + std::int64_t(sr) * cols + kChunk * c + 8 * lane));
+            scale[r] =
+                __ldg(scales + std::int64_t(gr) * (cols / 32) + (kChunk / 32) * c + (lane >> 2));
         }
     }
     __device__ __forceinline__ void unpack_to_smem(__half* dst, int stride, int lane) const {
@@ -437,14 +464,14 @@ struct TcWeights8<Form::Coded> {
         if (lane < 8) {
             const int sr  = (first + lane < rows) ? lane : 0;
             const auto* p = base + (std::int64_t(sr) * chunks + c) * bytes;
-            my_tail       = *reinterpret_cast<const uint4*>(p + kChunk / 2 * 3);
+            my_tail       = __ldg(reinterpret_cast<const uint4*>(p + kChunk / 2 * 3));
         }
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const int sr  = (first + r < rows) ? r : 0;
             const auto* p = base + (std::int64_t(sr) * chunks + c) * bytes;
-            low[r]        = *reinterpret_cast<const uint2*>(p + 8 * lane);
-            codes[r]      = *reinterpret_cast<const unsigned*>(p + kChunk + 4 * lane);
+            low[r]        = __ldcs(reinterpret_cast<const uint2*>(p + 8 * lane));
+            codes[r]      = __ldcs(reinterpret_cast<const unsigned*>(p + kChunk + 4 * lane));
         }
     }
     __device__ __forceinline__ void unpack_to_smem(__half* dst, int stride, int lane) const {
@@ -519,7 +546,7 @@ __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int
             const int seg = idx & 31;
             const int col = (seg * 8) ^ ((tok & 3) << 4);
             if (tok < n) {
-                const uint4 v = x_u4[tok * col8 + 32 * c + seg];
+                const uint4 v = __ldg(x_u4 + tok * col8 + 32 * c + seg);
                 uint4 h4;
                 h4.x = bf2_to_fp16x2_sat(v.x);
                 h4.y = bf2_to_fp16x2_sat(v.y);
@@ -556,9 +583,10 @@ __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int
         }
 
         // 3. Tensor Core loop overlaps 100% with c+1 HBM2 loads!
+        // Unroll 4x (one 64-K swizzle cycle) to cap LDS.64 hoisting and keep REG <= 128.
         const __half* sx = ((cur == 0) ? stage_x0 : stage_x1) + n_c * kStride;
         const __half* sw = my_sw + m_r * kStride;
-#pragma unroll
+#pragma unroll 4
         for (int k0 = 0; k0 < kChunk; k0 += 16) {
             const int k_swiz = (k0 ^ swiz) + 4 * q;
             const uint2 av = *reinterpret_cast<const uint2*>(sw + k_swiz);
@@ -597,32 +625,47 @@ __device__ __forceinline__ void project_rows_tc_sm70(const Projection& part, int
 }
 
 template <int N, Form F>
-__global__ void __launch_bounds__(128, 3)
+__global__ void __launch_bounds__(128, N == 8 ? 4 : 3)
     project_tc_sm70_form_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
     constexpr int kRows = 32;
-    int tile = blockIdx.x, which = 0;
-    while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
-        tile -= (parts.at[which++].rows + kRows - 1) / kRows;
-    }
-    const Projection& part = parts.at[which];
-    const int first        = tile * kRows + (int(threadIdx.x) >> 5) * 8;
+    Projection part{};
+    int tile = 0;
+    select_part<kRows>(parts, int(blockIdx.x), part, tile);
+    const int first = tile * kRows + (int(threadIdx.x) >> 5) * 8;
     project_rows_tc_sm70<N, F>(part, first, x, cols, n);
 }
 
 template <int N, bool Mxfp8>
 void launch_tc_sm70(const Parts& parts, const B* x, int cols, int n, cudaStream_t stream) {
     constexpr std::size_t smem = (2 * N + 32) * kChunk * sizeof(__half);
-    static const bool configured = [] {
-        auto set_carve = [](const void* fn) {
-            cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                 cudaSharedmemCarveoutMaxShared);
-        };
-        set_carve(reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Coded>));
-        set_carve(reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Mxfp8>));
-        set_carve(reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Words>));
-        return true;
-    }();
-    (void)configured;
+    static std::atomic<std::uint64_t> carved_tc{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        const std::uint64_t bit = std::uint64_t(1) << dev;
+        if ((carved_tc.load(std::memory_order_relaxed) & bit) == 0) {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &st) == cudaSuccess &&
+                st == cudaStreamCaptureStatusNone) {
+                const cudaError_t e1 = cudaFuncSetAttribute(
+                    reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Coded>),
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                const cudaError_t e2 = cudaFuncSetAttribute(
+                    reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Mxfp8>),
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                const cudaError_t e3 = cudaFuncSetAttribute(
+                    reinterpret_cast<const void*>(project_tc_sm70_form_kernel<N, Form::Words>),
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                if (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess) {
+                    carved_tc.fetch_or(bit, std::memory_order_relaxed);
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+    }
     Parts p_coded{}, p_mxfp8{}, p_words{};
     int b_coded = 0, b_mxfp8 = 0, b_words = 0;
     for (int i = 0; i < parts.count; ++i) {
